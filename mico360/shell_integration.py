@@ -1,4 +1,4 @@
-"""Windows Explorer "MICO360 Toolkit" right-click menu.
+"""Windows Explorer "MICO360 Doc Toolkit" right-click menu.
 
 Registers a cascading context-menu (per file type) so a user can right-click a
 supported file, pick a tool, and have the app open that tool with the file
@@ -25,12 +25,12 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-MENU_TITLE = "MICO360 Toolkit"
+MENU_TITLE = "MICO360 Doc Toolkit"
 PARENT_KEY = "MICO360Toolkit"                 # our verb key under <ext>\shell
 # A single top-level "just open it" verb that opens the target in the app and
 # lets it auto-route by file type (no specific tool preselected).
 OPEN_KEY = "MICO360Open"
-OPEN_TITLE = "Open with MICO360 Toolkit"
+OPEN_TITLE = "Open with MICO360 Doc Toolkit"
 DEFAULT_BASE = r"Software\Classes\SystemFileAssociations"
 
 # Curated, ordered actions per file family — the tools a user most often wants
@@ -125,7 +125,7 @@ def launch_command(tool_id: str, launch_prefix: str | None = None,
 
 
 def open_command(launch_prefix: str | None = None, arg: str = "%1") -> str:
-    """Command for the top-level "Open with MICO360 Toolkit" verb: open the
+    """Command for the top-level "Open with MICO360 Doc Toolkit" verb: open the
     target with no tool preselected so the app auto-routes by file type (for a
     folder, by what's inside it). ``arg`` is ``%1`` (file) or ``%V`` (folder)."""
     prefix = launch_prefix if launch_prefix is not None else _launch_prefix()
@@ -194,7 +194,7 @@ def register(base: str = DEFAULT_BASE, launch_prefix: str | None = None) -> bool
                    launch_command(tid, launch_prefix, arg=arg))
 
     def write_open(shell_base: str, arg: str) -> None:
-        # A single top-level verb: "Open with MICO360 Toolkit" (auto-route).
+        # A single top-level verb: "Open with MICO360 Doc Toolkit" (auto-route).
         key = rf"{shell_base}\{OPEN_KEY}"
         setval(key, "MUIVerb", OPEN_TITLE)
         if icon:
@@ -296,14 +296,28 @@ def registered_command(base: str = DEFAULT_BASE) -> str:
         return ""
 
 
+def registered_title(base: str = DEFAULT_BASE) -> str:
+    """The title our PDF right-click menu currently shows ('' if none)."""
+    if not _available():
+        return ""
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            rf"{base}\.pdf\shell\{PARENT_KEY}") as k:
+            return str(winreg.QueryValueEx(k, "MUIVerb")[0])
+    except OSError:
+        return ""
+
+
 def self_heal(base: str = DEFAULT_BASE, launch_prefix: str | None = None) -> str:
-    """Keep a registered menu pointing at *this* app. If the install moved (or
-    an older build registered different entries) the menu is rewritten; menus
+    """Keep a registered menu pointing at *this* app, with this version's
+    titles. If the install moved, or an older build registered different
+    entries (e.g. the old "MICO360 Toolkit" title), the menu is rewritten; menus
     the user turned off are left alone. Returns 'ok', 'rewritten' or 'off'."""
     if not _available() or not is_registered(base):
         return "off"
     want = open_command(launch_prefix, "%1")
-    if registered_command(base) == want:
+    if registered_command(base) == want and registered_title(base) == MENU_TITLE:
         return "ok"
     register(base, launch_prefix)
     return "rewritten"

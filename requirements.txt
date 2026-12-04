@@ -15,7 +15,7 @@ vtracer>=0.6.11         # Image -> SVG vector tracing (SVG rendering uses PyMuPD
 # Word → PDF engine chain
 python-docx>=1.1.0      # read .docx for the built-in fallback
 reportlab>=4.0.0        # render the fallback PDF
-docx2pdf>=0.1.8         # use Microsoft Word via COM when it is installed
+pywin32>=306; sys_platform == "win32"   # Microsoft Office via COM, file properties (Win32)
 
 # OCR for scanned PDFs (self-contained, no external binary).
 # rapidocr pulls in CPU onnxruntime. On Windows the build swaps it for

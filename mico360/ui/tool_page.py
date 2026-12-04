@@ -40,7 +40,7 @@ from mico360.core.tools import AGGREGATE, Tool
 from mico360.core.util import human_size
 from mico360.logging_setup import get_logger
 from mico360.theme import palette
-from mico360.ui.file_collector import MAX_FILES, collect_files_detailed
+from mico360.ui.file_collector import MAX_FILES, collect_entries
 from mico360.ui.options_widget import OptionsWidget
 from mico360.ui.widgets import (
     ROLE_NAME, ROLE_STATE, ROLE_SUB, Card, Chip, DropArea, FileListWidget,
@@ -98,6 +98,10 @@ class QueueItem:
     msg: str = ""
     outputs: list = field(default_factory=list)
     size: int = -1                  # cached at add time — never stat() per repaint
+    # De-duplication identity (the resolved path), cached so an import doesn't
+    # re-resolve every queued file: that made re-adding a large folder O(queue)
+    # filesystem calls (~5 s for 5,000 files). Filled in lazily when missing.
+    key: object = field(default=None, repr=False, compare=False)
 
 
 class _StatusProxy:
@@ -123,6 +127,8 @@ class _StatusProxy:
 
 
 class ToolPage(QWidget):
+    _scans = 0                    # folder imports still being read in the background
+    _scan_cancels: tuple = ()     # their cancel flags (threading.Event)
     activity = Signal(str)        # forwards notable lines to the global activity log
     toast = Signal(str, str)      # (message, kind) for a transient notification
     toastAction = Signal(str, str, str, object)  # (message, kind, action, callback)
@@ -249,7 +255,7 @@ class ToolPage(QWidget):
         # Compact drop band — small, so the queue gets the vertical space.
         self.drop = DropArea(compact=True)
         self.drop.set_prompt(*drop_prompt(self.tool.accept))
-        self.drop.pathsAdded.connect(self.add_paths)
+        self.drop.pathsAdded.connect(self.import_paths)
         self.drop.browseFiles.connect(self._browse_files)
         self.drop.browseFolder.connect(self._browse_folder)
         card.add(self.drop)
@@ -690,15 +696,89 @@ class ToolPage(QWidget):
             return os.path.normcase(os.path.abspath(str(p)))
 
     def add_paths(self, paths: list) -> None:
-        """Import files/folders into the queue. Unsupported, unreadable and
-        duplicate files are skipped and reported — never fatal."""
-        found, stats = collect_files_detailed(paths, self.tool.accept)
+        """Import files/folders into the queue, synchronously. Unsupported,
+        unreadable and duplicate files are skipped and reported — never fatal.
+        (The window's drop / Browse folder use import_paths, which reads
+        folders off the UI thread.)"""
+        found, stats = collect_entries(paths, self.tool.accept)
+        self._merge_found(found, stats)
+
+    def import_paths(self, paths: list) -> None:
+        """Import from the UI. Plain files are added right away; anything with
+        a folder in it is scanned on a background thread so a huge or slow
+        folder never freezes the window. While it scans, the queue header says
+        "Scanning…" and Start waits; Esc cancels the scan."""
+        import os
+        paths = list(paths)
+
+        def _is_dir(p) -> bool:
+            try:
+                return os.path.isdir(str(p))
+            except (OSError, ValueError):
+                return False
+        if not any(_is_dir(p) for p in paths):
+            self.add_paths(paths)
+            return
+        self._scan_in_background(paths)
+
+    def _scan_in_background(self, paths: list) -> None:
+        import threading
+        from mico360.ui.bg import run_in_background
+        accept = set(self.tool.accept)
+        cancel = threading.Event()
+        self._scans += 1
+        self._scan_cancels = tuple(self._scan_cancels) + (cancel,)
+        self._update_counts()
+
+        def work():
+            found, stats = collect_entries(paths, accept, is_cancelled=cancel.is_set)
+            sizes = []
+            for p, _k in found:              # stat here too, not on the UI thread
+                if cancel.is_set():
+                    stats.stopped = "cancelled"
+                    break
+                sizes.append(_safe_size(p))
+            return found, stats, sizes
+
+        def finish():
+            self._scans = max(0, self._scans - 1)
+            self._scan_cancels = tuple(c for c in self._scan_cancels if c is not cancel)
+            if not self._scans and self.controller is None:
+                self.btn_start.setEnabled(True)
+
+        def ok(result):
+            finish()
+            found, stats, sizes = result
+            if stats.stopped == "cancelled":
+                self._update_counts()
+                self._log("Folder import cancelled — nothing was added.")
+                return
+            self._merge_found(found, stats, sizes)
+
+        def failed(msg):
+            finish()
+            self._update_counts()
+            self._log(f"Couldn't read the folder: {msg}")
+
+        run_in_background(self, work, ok, failed)
+
+    def _cancel_scans(self) -> bool:
+        """Stop any folder scan in progress. True if there was one."""
+        for c in self._scan_cancels:
+            c.set()
+        return bool(self._scan_cancels)
+
+    def _merge_found(self, found, stats, sizes=None) -> None:
+        """Add collected ``(path, dedupe_key)`` entries to the queue and report
+        what happened. ``sizes`` (one per entry) skips the stat() when the
+        background scan already did it."""
         by_key: dict = {}
         for it in self.items:
-            by_key.setdefault(self._dedupe_key(it.path), []).append(it)
+            if it.key is None:
+                it.key = self._dedupe_key(it.path)
+            by_key.setdefault(it.key, []).append(it)
         added = dupes = requeued = 0
-        for p in found:
-            key = self._dedupe_key(p)
+        for n, (p, key) in enumerate(found):
             if key in by_key:
                 # Adding a file that already ran means "do it again": put its
                 # finished row back to pending instead of silently ignoring it
@@ -711,7 +791,8 @@ class ToolPage(QWidget):
                 else:
                     dupes += 1
                 continue
-            item = QueueItem(path=p, size=_safe_size(p))
+            size = sizes[n] if sizes is not None and n < len(sizes) else _safe_size(p)
+            item = QueueItem(path=p, size=size, key=key)
             self.items.append(item)
             by_key[key] = [item]
             added += 1
@@ -734,6 +815,9 @@ class ToolPage(QWidget):
             if stats.truncated:
                 self.toast.emit(
                     f"Import stopped at the {MAX_FILES:,}-file limit", "info")
+            elif stats.stopped in ("scan_limit", "time"):
+                self.toast.emit("Import stopped early — the folder is too "
+                                "large or slow to read in full", "info")
         if dupes and added:
             self._log(f"{dupes} file(s) were already queued.")
 
@@ -864,7 +948,12 @@ class ToolPage(QWidget):
             summary = "  ·  ".join(bits)
             self.count_lbl.setText(summary)
             self.count_lbl.setToolTip(summary)
+        if self._scans:
+            self.count_lbl.setText("Scanning…" if n == 0
+                                   else self.count_lbl.text() + "  ·  scanning…")
         running = self.controller is not None
+        if self._scans:
+            self.btn_start.setEnabled(False)       # wait for the folder scan
         self.btn_remove_sel.setEnabled(n > 0)
         self.btn_remove_fin.setEnabled((done + failed) > 0)
         self.btn_clear.setEnabled(n > 0 and not running)
@@ -954,7 +1043,9 @@ class ToolPage(QWidget):
             self.toast.emit("Clipboard has no files to paste", "info")
 
     def cancel_if_running(self) -> None:
-        """Esc: stop the run, but only when one is actually in progress."""
+        """Esc: stop the run, but only when one is actually in progress.
+        Also stops a folder scan that is still reading."""
+        self._cancel_scans()
         if self.controller is not None:
             self._cancel()
 
@@ -1013,7 +1104,7 @@ class ToolPage(QWidget):
     def _browse_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Select a folder")
         if folder:
-            self.add_paths([folder])
+            self.import_paths([folder])
 
     def _set_output_path(self, path: str) -> None:
         self.out_edit.setText(path)
@@ -1182,6 +1273,9 @@ class ToolPage(QWidget):
         # Ctrl+Enter reaches here even while the Start button is disabled; a
         # second concurrent batch would process every file twice.
         if self.controller is not None:
+            return
+        if self._scans:
+            self.toast.emit("Still reading the folder — Start when it's done.", "info")
             return
         if not self.items:
             QMessageBox.information(self, "No files", "Add one or more files first.")
@@ -1369,7 +1463,14 @@ class ToolPage(QWidget):
             note = (f"→ {outs[0].name}" if len(outs) == 1
                     else (f"→ {len(outs)} files" if outs else "done"))
             new_state = "done"
-            self._log(f"✓  {result.label} — done")
+            warns = list(getattr(result, "warnings", None) or [])
+            if warns:
+                # Done, but not everything asked for could be applied.
+                note += "  ·  ⚠ " + " ".join(warns)
+                self._log(f"⚠  {result.label} — done with warnings: "
+                          + " ".join(warns))
+            else:
+                self._log(f"✓  {result.label} — done")
         else:
             new_state, note = "failed", result.message
             self._log(f"✗  {result.label} — {result.message}")
@@ -1412,6 +1513,9 @@ class ToolPage(QWidget):
         elapsed = summary["elapsed"]
         msg = (f"Done — {summary['ok']} ok, {summary['failed']} failed, "
                f"{summary['skipped']} skipped in {elapsed:.1f}s")
+        warned = summary.get("warned", 0)
+        if warned:
+            msg += f"  ·  {warned} with warnings"
         saved = self._total_saved()
         if saved:
             msg += f"  ·  {saved}"
@@ -1430,6 +1534,8 @@ class ToolPage(QWidget):
                                     f"{summary['failed']} file(s) failed:\n\n{details}")
         elif summary["cancelled"]:
             self.header_chip.set_state("ready", "Cancelled")
+        elif warned:
+            self.header_chip.set_state("ok", "Done with warnings")
         else:
             self.header_chip.set_state("ok", "Done")
 
@@ -1448,6 +1554,11 @@ class ToolPage(QWidget):
         elif failed:
             settings.add_activity(f"{self.tool.name} — {ok} done, {failed} failed")
             self.toast.emit(f"{self.tool.name}: {failed} file(s) failed", "error")
+        elif warned:
+            settings.add_activity(f"{self.tool.name} — {ok} file(s) done, "
+                                  f"{warned} with warnings")
+            self.toast.emit(f"{self.tool.name}: {ok} file(s) done, {warned} with "
+                            "warnings — see the file list", "info")
         else:
             settings.add_activity(f"{self.tool.name} — {ok} file(s) done")
             self.toast.emit(f"{self.tool.name}: {ok} file(s) done", "ok")

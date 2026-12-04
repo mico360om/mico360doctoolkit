@@ -86,11 +86,24 @@ def _trash_windows(p: Path) -> bool:
     return ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op)) == 0
 
 
+# The path is passed to AppleScript as a run-handler ARGUMENT, never spliced
+# into the script text, so a file name containing quotes, backslashes or "&"
+# can't change what the script does.
+_MAC_TRASH_SCRIPT = (
+    "on run argv",
+    "repeat with p in argv",
+    'tell application "Finder" to delete (POSIX file (contents of p))',
+    "end repeat",
+    "end run",
+)
+
+
 def _trash_mac(p: Path) -> bool:
-    script = ('tell application "Finder" to delete POSIX file '
-              f'"{p}"')
-    return subprocess.run(["osascript", "-e", script],
-                          capture_output=True).returncode == 0
+    argv = ["osascript"]
+    for line in _MAC_TRASH_SCRIPT:
+        argv += ["-e", line]
+    argv += ["--", str(p)]
+    return subprocess.run(argv, capture_output=True).returncode == 0
 
 
 def _trash_linux(p: Path) -> bool:

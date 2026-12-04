@@ -23,7 +23,7 @@ import difflib
 import re
 import time
 
-from mico360.core.ai import AiConfig, chat
+from mico360.core.ai import LONG_TIMEOUT, AiConfig, chat
 from mico360.logging_setup import get_logger
 
 log = get_logger("mico360.ocr_ai")
@@ -57,23 +57,110 @@ _SYSTEM = (
 MIN_SIMILARITY = 0.8
 _OCR_DIGIT_LOOKALIKES = str.maketrans({"O": "0", "o": "0", "D": "0", "l": "1",
                                        "I": "1", "|": "1"})
+_DASHES = str.maketrans({c: "-" for c in
+                         "\u2010\u2011\u2012\u2013\u2014\u2015\u2212\ufe63\uff0d~"})
+_LOOKALIKE_RUN = re.compile(r"[\dOoDlI|]+")
+_SP = "[ \u00a0\u2009\u202f]"            # a space, also no-break / thin ones
+# A number: digit groups joined by . : / - (OCR may space these out),
+# by , or ' (no spaces), or by a space before a 3-digit group ("1 234").
+_NUMBER = re.compile(rf"\d+(?:{_SP}*[.:/\-]{_SP}*\d+|[,']\d+|{_SP}+\d{{3}}(?!\d))*")
+_NUM_PREFIX = set("-+($£€¥₹")         # sign, accounting bracket, currency
+_NUM_SUFFIX = set("%‰‱)$£€¥₹")
 
 
-def _digits(text: str) -> list[str]:
-    return re.findall(r"\d+", text)
+def _normalise_numbers(text: str) -> str:
+    """*text* with the OCR misreads that don't change a number evened out, so a
+    misread and its correction give the same :func:`_number_signature`:
+    dash look-alikes (— – − ~) become "-", an "S" right before a digit is a
+    "$", and O/o/D -> 0, l/I/| -> 1 inside a run of digits and look-alikes
+    that holds a real digit and isn't part of a word ("2O26", "l00", "100.O0";
+    not "Due" or "Hello2")."""
+    t = text.translate(_DASHES)
+    t = re.sub(r"(?<![^\W\d_])S(?=\d)", "$", t)
+
+    def _fix(m):
+        run, a, b = m.group(0), m.start(), m.end()
+        if not re.search(r"\d", run):
+            return run
+        if (a and t[a - 1].isalpha()) or (b < len(t) and t[b].isalpha()):
+            return run
+        return run.translate(_OCR_DIGIT_LOOKALIKES)
+    return _LOOKALIKE_RUN.sub(_fix, t)
 
 
-def _digits_allowing_lookalikes(text: str) -> list[str]:
-    """Digit runs of *text* after fixing the classic OCR look-alikes inside
-    tokens that already contain a digit ("2O26" → "2026", "1l5" → "115")."""
-    toks = [t.translate(_OCR_DIGIT_LOOKALIKES) if re.search(r"\d", t) else t
-            for t in text.split()]
-    return _digits(" ".join(toks))
+def _number_shape(core: str) -> tuple:
+    """What a number's digits and separators *mean*, so a change of layout that
+    keeps the value compares equal and anything else doesn't.
+
+    * Spaces around ``. : / -`` are dropped ("100 . 00" = "100.00").
+    * Any ``: / -`` makes the number structural (a date, time, range, phone
+      number): it is compared literally — "12:50", "01/02/2026" and "10-20"
+      never equal "12.50", "01-02-2026" or "10 20".
+    * Otherwise the last ``,`` or ``.`` is the decimal mark when it occurs once
+      and (a) it isn't followed by exactly three digits, or (b) other
+      separators come before it ("1,000.000"), or (c) it is a point. A lone
+      comma before exactly three digits is a thousands separator ("1,234" is
+      one thousand…, "1.234" is one point…), so "1,234" -> "1.234" is refused.
+    * Every other separator (``,`` ``.`` ``'`` or a space) must be followed by
+      exactly three digits — thousands grouping, which may be added, removed or
+      swapped for another grouping character without changing the value
+      ("1 234.00" = "1,234.00" = "1234.00"). If it isn't ("1.2.3", "01.02.26")
+      the number is compared literally.
+    * A lone decimal comma counts as a point ("12,50" = "12.50"); with grouping
+      present the decimal character itself is kept, so "1,234.50" ->
+      "1.234,50" (separators swapped) is refused.
+    The digits themselves are kept as written (Arabic-Indic digits stay
+    distinct from 0-9)."""
+    s = re.sub(_SP + "+", " ", core)
+    s = re.sub(r" ?([.:/\-]) ?", r"\1", s)
+    parts = re.split(r"([.,:/\-' ])", s)
+    groups, seps = parts[0::2], parts[1::2]
+    if not seps:
+        return ("n", s, None, "")
+    if any(c in ":/-" for c in seps):
+        return ("s", s.replace(" ", ""))
+    last = seps[-1]
+    dec = None
+    if last in ",." and seps.count(last) == 1 and (
+            len(groups[-1]) != 3 or len(set(seps)) > 1 or last == "."):
+        dec = len(seps) - 1
+    grouping = [i for i in range(len(seps)) if i != dec]
+    if any(len(groups[i + 1]) != 3 for i in grouping):
+        return ("s", s.replace(" ", ""))
+    digits = "".join(groups)
+    if dec is None:
+        return ("n", digits, None, "")
+    return ("n", digits, len(groups[-1]), last if grouping else ".")
 
 
-def _digits_in_words_as_letters(text: str) -> list[str]:
-    """Digit runs of *text* when a stray 0/1/5/8 inside a mostly-letters word
-    is the misread ("f0x" → "fox", "Hel1o" → "Hello")."""
+def _number_signature(text: str) -> list[tuple]:
+    """One entry per number in *text* (after :func:`_normalise_numbers`): its
+    sign / bracket / currency in front, the meaning of its digits and
+    separators (:func:`_number_shape`), and any %, ‰, currency or closing
+    bracket after it. Two lines whose signatures differ say something different
+    about an amount, date, percentage or quantity."""
+    t = _normalise_numbers(text)
+    sig = []
+    for m in _NUMBER.finditer(t):
+        i, pre = m.start() - 1, set()
+        while i >= 0 and (t[i].isspace() or t[i] in _NUM_PREFIX):
+            if not t[i].isspace():
+                pre.add(t[i])
+            i -= 1
+        j, suf = m.end(), set()
+        while j < len(t) and (t[j].isspace() or t[j] in _NUM_SUFFIX):
+            if not t[j].isspace():
+                suf.add(t[j])
+            j += 1
+        sig.append(("".join(sorted(pre)), _number_shape(m.group(0)),
+                    "".join(sorted(suf))))
+    return sig
+
+
+def _in_word_digits_as_letters(text: str) -> str:
+    """*text* with a stray 0/1/5/8 inside a mostly-letters word taken as the
+    misread it is ("f0x" -> "fx", "Hel1o" -> "Helo"), so correcting it to a
+    letter doesn't count as dropping a number."""
     out = []
     for t in text.split():
         letters = sum(c.isalpha() for c in t)
@@ -82,7 +169,7 @@ def _digits_in_words_as_letters(text: str) -> list[str]:
                 c for c in t if c.isdigit())):
             t = re.sub(r"[0158]", "", t)
         out.append(t)
-    return _digits(" ".join(out))
+    return " ".join(out)
 
 
 def _words_resemble(orig: str, fixed: str) -> bool:
@@ -129,15 +216,19 @@ def _shape(word: str) -> str:
 
 def is_safe_correction(orig: str, fixed: str) -> bool:
     """True when *fixed* is a plausible OCR correction of *orig*: it is close
-    to the original and it doesn't change any number (amounts, dates, invoice
-    numbers) beyond undoing an O/0 or l/1 misread."""
+    to the original and it doesn't change what any number says — its digits,
+    sign or accounting brackets, currency, %, decimal point or the kind of
+    separator (date, time, range) — beyond undoing a misread: O/0 and l/1
+    inside a number, a dash look-alike for "-", "S" for "$", a space inside a
+    number, a decimal comma for a point, or thousands grouping that keeps the
+    value. See :func:`_number_signature` and :func:`_number_shape`."""
     if fixed == orig:
         return True
     if not fixed.strip():
         return not orig.strip()
-    d = _digits(fixed)
-    if d not in (_digits(orig), _digits_allowing_lookalikes(orig),
-                 _digits_in_words_as_letters(orig)):
+    sig = _number_signature(fixed)
+    if sig not in (_number_signature(orig),
+                   _number_signature(_in_word_digits_as_letters(orig))):
         return False
     if not _words_resemble(orig, fixed):
         return False
@@ -364,6 +455,9 @@ def _correct_chunk(cfg: AiConfig, chunk: list[str], is_cancelled=None) -> list[s
                  [{"role": "system", "content": _SYSTEM},
                   {"role": "user", "content": numbered}],
                  max_tokens=_MAX_TOKENS, temperature=0,
+                 # A whole page of corrected lines is long output: the API
+                 # guide (§7) asks for 180 s rather than 120 s for that.
+                 timeout=LONG_TIMEOUT,
                  cancel=cancel_event(is_cancelled))
     return _parse_numbered(reply, len(chunk))
 

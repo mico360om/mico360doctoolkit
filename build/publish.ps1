@@ -14,6 +14,23 @@
 #>
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
+
+# Run a native command quietly and return its exit code. Under
+# $ErrorActionPreference = "Stop", Windows PowerShell 5.1 turns REDIRECTED
+# native stderr (e.g. gh's "not logged in" / "release not found") into a
+# terminating error, so the preference is relaxed to Continue for this call
+# only and always restored.
+function Invoke-NativeQuiet {
+    param([Parameter(Mandatory = $true)][string]$Exe, [string[]]$ArgList = @())
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $Exe @ArgList *> $null
+        return $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
 Set-Location $Root
 
 # Portable gh installed earlier; fall back to gh on PATH.
@@ -48,8 +65,7 @@ if ($LatestHash -ne $Hash) { throw "Setup-Latest.exe does not match the $Version
 "$LatestHash  $LatestName" | Out-File -FilePath $LatestSidecar -Encoding ascii -NoNewline
 
 # Authenticate if needed (opens your browser).
-& $Gh auth status 2>$null
-if ($LASTEXITCODE -ne 0) {
+if ((Invoke-NativeQuiet -Exe $Gh -ArgList @("auth", "status")) -ne 0) {
     Write-Host "Authenticating GitHub CLI (a browser window will open)..." -ForegroundColor Cyan
     & $Gh auth login --hostname github.com --git-protocol https --web
     if ($LASTEXITCODE -ne 0) { throw "gh auth login failed/cancelled." }
@@ -58,14 +74,8 @@ if ($LASTEXITCODE -ne 0) {
 $assets = @($Installer, $Sidecar, $Latest, $LatestSidecar)
 if (Test-Path $Onefile) { $assets += $Onefile }
 
-# "release not found" arrives on stderr; under ErrorActionPreference=Stop,
-# Windows PowerShell 5.1 turns redirected native stderr into a fatal error -
-# which made publishing a NEW version fail right here.
-$prevEap = $ErrorActionPreference
-$ErrorActionPreference = "Continue"
-& $Gh release view $Tag *> $null
-$releaseExists = ($LASTEXITCODE -eq 0)
-$ErrorActionPreference = $prevEap
+# "release not found" arrives on stderr - see Invoke-NativeQuiet.
+$releaseExists = ((Invoke-NativeQuiet -Exe $Gh -ArgList @("release", "view", $Tag)) -eq 0)
 if (-not $releaseExists) {
     Write-Host "Creating release $Tag..." -ForegroundColor Cyan
     $notesArg = if (Test-Path $Notes) { @("--notes-file", $Notes) } else { @("--generate-notes") }

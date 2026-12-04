@@ -41,7 +41,7 @@ hiddenimports = [
     "PySide6.QtSvg",       # QSvgRenderer — tintable monochrome tool icons
     "fitz", "pypdf", "pptx", "PIL", "pdf2docx", "img2pdf", "pillow_heif",
     # Word -> PDF engine chain
-    "docx", "reportlab", "docx2pdf",
+    "docx", "reportlab",
     "win32com", "win32com.client", "pythoncom", "pywintypes",
     # File-properties tool (Date Created / Owner) via the Win32 API
     "win32file", "win32con", "win32security", "ntsecuritycon",
@@ -64,7 +64,7 @@ hiddenimports = [
 ]
 
 # Bundle tricky packages completely (data files, submodules).
-for pkg in ("pdf2docx", "fontTools", "pptx", "reportlab", "docx", "docx2pdf",
+for pkg in ("pdf2docx", "fontTools", "pptx", "reportlab", "docx",
             "rapidocr_onnxruntime", "onnxruntime", "cryptography",
             "pdfplumber", "pdfminer", "openpyxl", "pypdfium2", "vtracer",
             "pillow_heif"):

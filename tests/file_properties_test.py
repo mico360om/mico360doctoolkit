@@ -93,16 +93,31 @@ def main() -> int:
         check("Date Created skipped gracefully off-Windows",
               any("only be set on Windows" in m for m in msgs) or True)
 
-    # --- owner with a bogus account must not crash; reports a note -------
+    # --- owner with a bogus account: nothing could be set, so the file FAILS
+    # with the reason (it used to "succeed" with an unchanged copy) ---------
+    msgs.clear()
+    err = ""
+    try:
+        P.set_file_properties(src, out_dir / "owner",
+                              {"owner": "NoSuchAccount_zzz", "overwrite": True},
+                              lambda m: msgs.append(m))
+    except P.ProcessError as exc:
+        err = str(exc)
+    check("owner-only failure fails the file with a helpful reason",
+          "owner" in err.lower() and "administrator" in err.lower(), err)
+    check("owner-only failure leaves no copy",
+          not any((out_dir / "owner").glob("*")))
+
+    # --- part applied (date ok, owner not): a copy plus a warning --------
     msgs.clear()
     res2 = P.set_file_properties(
-        src, out_dir,
-        {"owner": "NoSuchAccount_zzz", "overwrite": True},
+        src, out_dir / "partial",
+        {"date_modified": "2024-01-02 03:04:05", "owner": "NoSuchAccount_zzz"},
         lambda m: msgs.append(m))
-    check("owner failure is handled (no crash, output produced)",
-          res2 and res2[0].exists())
-    check("owner failure reports a helpful note",
-          any("Owner" in m for m in msgs), str(msgs[-1:]))
+    check("partial success still produces the copy", res2 and res2[0].exists())
+    check("partial success reports a warning about the owner",
+          any(m.startswith("Warning:") and "owner" in m for m in msgs),
+          str(msgs[:1]))
 
     # --- nothing entered -> unchanged copy ------------------------------
     msgs.clear()

@@ -5,7 +5,7 @@ from mico360 import __app_name__, __publisher__, __version__
 
 # Bump whenever the Terms or Privacy Policy text changes (shown on both pages;
 # tests/docs_sync_test.py checks it is a real, current date).
-LEGAL_UPDATED = "22 October 2026"
+LEGAL_UPDATED = "4 December 2026"
 
 EMAIL = "info@mico360.com"
 WEBSITE = "www.mico360.com"
@@ -37,7 +37,7 @@ features, and only when you turn them on (see the Privacy Policy).</p>
   <li>Optional, <b>opt-in AI</b>: metadata suggestions you review before anything is
       applied, and an OCR clean-up that sends the recognised text to the AI you
       configure — the System AI or your own OpenAI-compatible API.</li>
-  <li>On Windows, an optional <b>“MICO360 Toolkit” right-click menu</b> (for files,
+  <li>On Windows, an optional <b>“MICO360 Doc Toolkit” right-click menu</b> (for files,
       several selected files and folders) that sends them straight to the matching
       tool, plus <b>keyboard shortcuts</b> for the whole workflow.</li>
   <li>Clean light &amp; dark themes (light by default), and built-in automatic updates.</li>
@@ -103,7 +103,7 @@ the accuracy of AI output. The System AI is provided on an "as available" basis
 and may change or be withdrawn.</p>
 
 <h3>5. Windows Explorer integration (optional)</h3>
-<p>On Windows the installer offers a "MICO360 Toolkit" right-click menu (a
+<p>On Windows the installer offers a "MICO360 Doc Toolkit" right-click menu (a
 checkbox you can untick). It adds a per-user entry to your own Windows registry,
 does not alter your default programs, stays off once you turn it off in Settings
 (updates don't add it back), and is removed when you uninstall the Software.</p>
@@ -181,8 +181,9 @@ itself always runs on your computer.</li>
 </ul>
 Nothing else is sent, and this app stores no copy of the text or the replies.
 Your saved API key is only ever sent to the server it was saved for, and a key built into
-the app for the System AI is only ever sent to the System AI. Your API key is stored encrypted on your
-computer (Windows account protection / DPAPI on Windows; obfuscated on macOS) and
+the app for the System AI is only ever sent to the System AI. On Windows your API key is stored encrypted on
+your computer with Windows account protection (DPAPI). If that protection is unavailable when
+you save it, or on macOS, the key is only obfuscated, not encrypted, and Settings says so. It
 is never displayed again after you save it. The connection to the System AI is
 encrypted in transit (HTTPS, with the server's certificate verified); if you use your
 own AI API, prefer an HTTPS address too when the content is sensitive.</li>
@@ -194,7 +195,7 @@ review and submit yourself), copy it, or email it. You can disable the prompt in
 </ul>
 
 <h3>4. Windows Explorer integration (optional)</h3>
-<p>If you turn on the "MICO360 Toolkit" right-click menu (Windows only), the app
+<p>If you turn on the "MICO360 Doc Toolkit" right-click menu (Windows only), the app
 adds a small entry to <b>your own user's Windows registry</b> so File Explorer can
 show the menu. This stores no personal data, collects nothing, and is removed when
 you turn it off in Settings or uninstall. When you pick a file from that menu, the

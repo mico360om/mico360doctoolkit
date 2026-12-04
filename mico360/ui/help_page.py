@@ -23,11 +23,15 @@ tool automatically.</p>
       <b>category heading</b> to collapse or expand it.</li>
   <li><b>Add your files</b> — drag &amp; drop files or whole folders onto the drop zone, or
       click <b>Browse files</b> / <b>Browse folder</b>. Folders are scanned recursively, and
-      only the file types that tool accepts are added.</li>
+      only the file types that tool accepts are added. A folder is read in the background — the
+      queue shows <i>Scanning…</i> and <b>Start</b> waits (press <b>Esc</b> to stop); very large or
+      slow folders stop after 100,000 items or one minute, and the Activity log says so.</li>
   <li><b>Set the options</b> on the right (quality, format, page ranges, OCR, target size…).
       The app remembers your last-used options for each tool.</li>
   <li><b>Choose where outputs go</b> — a folder you pick, or tick <b>Save beside
-      originals</b> to write each result beside its source (named “name (1).ext”, “name (2).ext”…).</li>
+      originals</b> to write each result beside its source (named “name (1).ext”, “name (2).ext”…).
+      <b>Overwrite same-named files</b> never replaces one of the files you're processing, or
+      another result of the same run — those get a number instead, e.g. <i>report (1).pdf</i>.</li>
   <li>Click <b>Start</b>. Your <b>original files are never modified</b>. Watch progress in the
       bar and the Activity log; double-click a finished file to open its output.</li>
 </ol>
@@ -54,7 +58,9 @@ tool automatically.</p>
   <li><b>Cancel</b> stops the batch: queued files are skipped, files in progress stop at
       the next safe point (their partial output is removed, and a helper program such as
       Ghostscript is stopped straight away) and finished results are kept. Closing the
-      window does the same — nothing keeps running in the background.</li>
+      window does the same — nothing keeps running in the background. A file that fails or is
+      cancelled leaves nothing half-written behind, and a file you chose to overwrite is only
+      replaced once its new version has been saved.</li>
   <li><b>Merge</b> and <b>Images → PDF</b> always combine <i>every</i> file in the queue,
       including ones finished in an earlier run.</li>
   <li>If a run finishes with failures, a <b>Retry <i>N</i> failed</b> button appears — one
@@ -123,8 +129,9 @@ tool automatically.</p>
       you) or <b>your own</b> OpenAI-compatible API
       (URL + key + model), press
       <b>Test connection</b>, and pick a model from the <b>Model</b> dropdown —
-      it lists the models your key may use and refreshes itself. Your API key is
-      encrypted on your computer and never shown again after saving.</li>
+      it lists the models the server offers right now and refreshes itself (a key
+      limited to certain models is refused the others). Your API key is encrypted on
+      Windows (only obfuscated on macOS) and never shown again after saving.</li>
   <li><b>Edit Metadata</b> — set any document property: Title, Author, Subject,
       Keywords, Creator, Producer, creation/modification dates, named fields
       (Company, Manager, Category, Comments), your own <i>custom</i> properties
@@ -135,58 +142,85 @@ tool automatically.</p>
       The <b>Privacy</b> menu can also <i>Scrub identifying info</i> (keeps only Title /
       Subject / Keywords; removes every other property, comment author names,
       embedded files and XMP, resets the dates and gives the file a new identifier) or
-      <i>Remove all metadata</i> before sharing.</li>
+      <i>Remove all metadata</i> before sharing. Removed data — embedded files, attachments and
+      XMP on pages, images, fonts and forms — is deleted from the file itself, so it can't be
+      recovered from the saved PDF.</li>
   <li><b>Searchable PDF (OCR)</b> — add an invisible text layer to a scanned PDF so it
       becomes selectable and searchable (the look of the page is unchanged). It also takes
       <b>images</b> — JPG, PNG, TIFF (every page of a multi-page TIFF), WEBP, BMP and HEIC —
       and turns each one into a <b>searchable PDF</b>: phone photos are turned upright and
       the page matches the picture. You can also right-click an image in File Explorer →
-      <i>MICO360 Toolkit → Searchable PDF (OCR)</i>.
+      <i>MICO360 Doc Toolkit → Searchable PDF (OCR)</i>.
       Recognition always runs <b>on your PC</b>; it does not need AI. Optionally,
       if you've set up AI in <b>Settings → AI provider</b>, <b>Use AI</b> sends the
       <b>recognised text of every page</b> to your AI to fix obvious recognition
-      errors (only small character fixes are accepted — numbers are never changed,
+      errors (only small character fixes are accepted — a misread character inside a number, such as
+      O→0, may be fixed, but a change to a number's value, sign, currency, percent, decimal
+      point or date is rejected and the original text is kept,
       and a word is never swapped for a different one). Certain slips, such as a
       letter O read inside a number, are fixed straight away; with a small model
       only the lines that look misread are sent for checking. It also fills in an
       <i>empty</i> Title/Subject. It's on by default once AI is set
       up; untick it to keep everything on your PC. Pages that already have text are
       skipped (you're told if there was nothing to OCR); tick <b>Redo OCR on pages that
-      already have text</b> to replace an earlier or poor OCR layer. Large text is read
+      already have text</b> to replace an earlier or poor OCR layer on scanned pages (only the
+      hidden OCR text is removed — visible text, stamps, comments and pending redactions stay
+      exactly as they were). Large text is read
       correctly at every <b>Quality</b> setting. Hover over any option to see a fuller
       explanation.</li>
   <li><b>PDF → …</b> — one tool to convert a PDF to <b>Word</b> (editable .docx; turn on
-      <b>OCR</b> for scanned pages), <b>PowerPoint</b> (<i>Auto</i> keeps text editable and
-      falls back to a page image so slides are never empty; OCR optional), <b>Excel</b>
+      <b>OCR</b> for scanned pages — scanned pages inside an otherwise normal PDF are recognised
+      too, and their text is added under the page picture), <b>PowerPoint</b> (<i>Auto</i> keeps
+      text editable, with pictures, charts and lines kept as an image behind it, and falls back
+      to a page image so slides are never empty; <i>Text</i> gives text boxes only; OCR optional;
+      a page larger than 56&nbsp;inches or smaller than 1&nbsp;inch is scaled to fit PowerPoint's
+      slide limits), <b>Excel</b>
       (pulls out tables, or page text when none are found), or <b>Images</b> (one per page,
-      JPG / PNG / WEBP / BMP / TIFF at a chosen DPI). Pick the target from <i>Convert to</i>.</li>
+      JPG / PNG / WEBP / BMP / TIFF at a chosen DPI; a very large page is rendered at a lower DPI
+      so it stays under 500 megapixels, and the log says so). Pick the target from
+      <i>Convert to</i>. Text that looks like a spreadsheet formula (=…) stays plain text in Excel.</li>
   <li><b>Office → PDF</b> — convert <b>Word, Excel or PowerPoint</b> to PDF; the type is
       detected from the file automatically. The conversion engine (<b>LibreOffice</b>) is
       <b>downloaded automatically the first time you use it</b> (one‑time, ~340&nbsp;MB) — then
       it works on any PC with no further setup, including legacy <i>.doc/.xls/.ppt</i> and
-      machines without Microsoft Office.</li>
+      machines without Microsoft Office. The engine is installed only after Windows confirms it is
+      signed by The Document Foundation; <b>Settings → Re-download engine</b> fetches a fresh copy
+      and keeps your current engine until the new one is ready. When Microsoft Office is used
+      instead, documents are opened read-only with macros turned off. Without LibreOffice or
+      Word, a basic built-in renderer converts Word files (text, headings, links and simple
+      tables); right-to-left and other complex scripts need LibreOffice.</li>
   <li><b>Document → Markdown</b> — convert <b>Word, Excel, PowerPoint or PDF</b> to clean
       Markdown (.md): headings, <b>bold</b>/<i>italic</i>, lists and tables for Word; a table
       per sheet for Excel; a section per slide for PowerPoint; page text (and tables) for PDF.
-      <i>.docx/.xlsx/.pptx/.pdf/.csv</i> work directly; other Office formats need LibreOffice.</li>
-  <li><b>Image → PDF</b> — combine images into one PDF, or make one PDF per image.</li>
+      <i>.docx/.xlsx/.pptx/.pdf/.csv</i> work directly; other Office formats need LibreOffice.
+      Links, PowerPoint tables and grouped shapes, and paragraph breaks are kept.</li>
+  <li><b>Image → PDF</b> — combine images into one PDF, or make one PDF per image. A
+      multi-page TIFF or animated WebP becomes one page per frame.</li>
   <li><b>SVG → Image</b> — rasterise SVG vector files to <b>PNG</b>, <b>JPEG</b> or
       <b>WEBP</b> at a chosen width (0 keeps the SVG's own size); PNG/WEBP keep
       transparency, JPEG is flattened onto a background.</li>
   <li><b>Image → SVG</b> — <i>Trace</i> an image into real vector paths (best for
       logos / line art; full-colour or black &amp; white), or <i>Embed</i> the image
       exactly inside an SVG (best for photos).</li>
-  <li><b>Resize Image</b> — batch-resize by width/height or percentage.</li>
+  <li><b>Resize Image</b> — batch-resize by width/height or percentage. Results over
+      500 megapixels (about 2&nbsp;GB in memory) are refused.</li>
   <li><b>Convert Image</b> — change format between PNG / JPG / WEBP / TIFF / BMP, and
-      convert <b>HEIC/HEIF</b> (iPhone photos) to any of them (or save as HEIC).</li>
+      convert <b>HEIC/HEIF</b> (iPhone photos) to any of them (or save as HEIC). Convert, Resize,
+      Watermark and Compress keep every page of a multi-page TIFF or animated WebP when the
+      result is TIFF or WebP; PNG, JPG and BMP hold one image, so only page 1 is kept and the
+      log says so.</li>
   <li><b>Watermark Image</b> — stamp text or a logo onto images.</li>
   <li><b>Compress Image</b> — presets, a <i>Target file size</i> in KB or MB, or custom quality; optional
-      resize and format change (JPEG / PNG / WEBP).</li>
+      resize and format change (JPEG / PNG / WEBP). If a target size is too small, the image is
+      scaled down step by step; if it still can't be reached you get the smallest version
+      achieved, and the log shows its size and dimensions.</li>
   <li><b>Edit File Properties</b> (System) — bulk-set Windows file properties on <b>any</b>
       files: <b>Date Created</b>, <b>Date Modified</b> and <b>Owner</b>. Type a date like
       <i>2026-06-07 14:30</i> (or <i>now</i>); leave a field blank to keep it. Your originals
       are never changed — a copy with the new properties is written to the output folder.
-      Setting the Owner needs administrator rights and a valid Windows account.</li>
+      Setting the Owner needs administrator rights and a valid Windows account. If none of the
+      properties can be set, that file fails and shows why; if only some can be set, the copy is
+      saved and the row shows a ⚠ warning.</li>
 </ul>
 
 <h3>OCR — turning scanned pages into editable text</h3>
@@ -201,7 +235,8 @@ and recovers the text.</p>
       together, and clear vertical gaps become paragraph breaks.</li>
   <li><b>Running OCR again:</b> pages that already have text are skipped (an earlier OCR
       counts). If that text is wrong, tick <b>Redo OCR on pages that already have
-      text</b> — it replaces the old OCR layer and never removes real, visible text.
+      text</b> — it replaces the old OCR layer and never removes real, visible text. Pages
+      whose own visible text already makes them searchable are left as they are.
       Large text (headings, phone photos) is handled automatically at any quality
       setting.</li>
   <li>Recognition runs <b>entirely on your computer</b> and works offline. Only the
@@ -210,7 +245,8 @@ and recovers the text.</p>
   <li><b>GPU acceleration:</b> if your PC has a graphics card, OCR automatically runs on it
       (via DirectML — any NVIDIA / AMD / Intel GPU) for a large speed-up, falling back to the
       CPU when no GPU is available or the GPU fails mid-job (Windows only). Toggle this
-      in <b>Settings → Performance</b>.</li>
+      in <b>Settings → Performance</b>; the change applies from the next file — no restart
+      needed.</li>
   <li><b>For the best accuracy:</b> start from a clean, straight, high-resolution scan
       (300&nbsp;dpi or more). Faint, skewed or low-contrast scans recognise less reliably.</li>
   <li>OCR is heavier than a normal conversion, so large documents take longer; the
@@ -238,15 +274,18 @@ and recovers the text.</p>
   <li>When you choose to update, the new version is <b>downloaded, verified (SHA-256) and
       installed</b> for you; the app closes briefly to finish and your settings are kept. After
       it reopens you'll see a <b>confirmation</b> with the installed version and time.</li>
+  <li>The installer is checked again just before it runs. Closing the update window, or
+      pressing <b>Esc</b> or <b>Cancel</b> during the download, cancels the update — nothing is
+      installed.</li>
   <li>Everything is optional — you can turn auto-checking off and update whenever you like.</li>
 </ul>
 
 <h3>Send files from File Explorer (Windows)</h3>
 <ul>
   <li><b>Right-click a supported file</b> (PDF, image, Office document or SVG) in File
-      Explorer and open the <b>“MICO360 Toolkit”</b> menu. It lists the tools that make
+      Explorer and open the <b>“MICO360 Doc Toolkit”</b> menu. It lists the tools that make
       sense for that file type.</li>
-  <li>Or choose <b>“Open with MICO360 Toolkit”</b> to just open the file (or folder) and
+  <li>Or choose <b>“Open with MICO360 Doc Toolkit”</b> to just open the file (or folder) and
       let the app pick the right tool automatically — handy when you're not sure which
       one you need.</li>
   <li>Pick an action and MICO360 opens on that tool with the file <b>already loaded</b> —
@@ -254,7 +293,7 @@ and recovers the text.</p>
   <li><b>Select several files</b> and right-click — every file lands in the <b>same
       queue</b> in one window, ready to run as a batch.</li>
   <li><b>Right-click a folder</b> (or the empty space inside an open folder) and use the
-      <b>“MICO360 Toolkit”</b> menu to run a job on <b>everything inside</b> — e.g.
+      <b>“MICO360 Doc Toolkit”</b> menu to run a job on <b>everything inside</b> — e.g.
       <i>Compress PDF</i> loads every PDF in the folder, <i>Compress Image</i> every image.
       Files that don't match the chosen tool are skipped.</li>
   <li>The installer offers it as a checkbox; turn it on or off any time in
@@ -303,7 +342,7 @@ and recovers the text.</p>
   <li><b>Conversion engine</b> — see the LibreOffice engine's status, download it ahead of
       time, or turn off the automatic first‑use download. <b>External tools</b> — point the
       app at an existing LibreOffice or at Ghostscript (for the smallest lossy PDF
-      compression). <b>Windows integration</b> — toggle the <b>“MICO360 Toolkit”
+      compression). <b>Windows integration</b> — toggle the <b>“MICO360 Doc Toolkit”
       right-click menu</b>.</li>
   <li><b>About &amp; Legal</b> — About Us, Terms &amp; Conditions, Privacy Policy, and contact info.</li>
 </ul>

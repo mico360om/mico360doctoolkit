@@ -53,6 +53,12 @@ def _key_protection() -> str:
         if ai_core.is_strongly_protected():
             return ("Your saved AI API key is <b>encrypted with your Windows "
                     "account protection (DPAPI)</b> and never shown again.")
+        if sys.platform.startswith("win"):
+            # DPAPI failed when the key was saved: say what really happened.
+            return ("Your saved AI API key is <b>only obfuscated, not "
+                    "encrypted</b> (Windows account protection was unavailable "
+                    "when it was saved) and never shown again. Save the key "
+                    "again to retry.")
         return ("Your saved AI API key is stored obfuscated on this platform "
                 "(no OS keychain integration yet) and never shown again.")
     except Exception:

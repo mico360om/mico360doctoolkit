@@ -38,8 +38,10 @@ SYSTEM_MODEL = "qwen2.5:0.5b"
 _LEGACY_SYSTEM_ORIGINS = frozenset({"http://ai.mico360.com:5310"})
 
 # A cold model load dominates the first request (~20s), so the platform's own
-# guidance is a client timeout of at least 120s.
+# guidance is a client timeout of at least 120s — and 180s for requests that
+# generate long text (API guide §7), such as a whole page of OCR clean-up.
 DEFAULT_TIMEOUT = 120
+LONG_TIMEOUT = 180
 CONNECT_TEST_TIMEOUT = 30
 
 # Transient statuses worth an automatic retry: 429 (rate/quota) and 503 (no node
@@ -150,8 +152,13 @@ def seal_key(plain: str) -> str:
     blob = _dpapi(raw, protect=True)
     if blob is not None:
         return "dpapi:" + base64.b64encode(blob).decode("ascii")
-    # No DPAPI (macOS/Linux): store obfuscated, never clear text, and mark it so
-    # the UI can tell the user it is only lightly protected on this platform.
+    # No DPAPI (macOS/Linux), or DPAPI failed on Windows: store obfuscated,
+    # never clear text, and mark it "b64:" so key_protection_status() — and so
+    # the UI — reports that it is only obfuscated, not encrypted. Saving still
+    # succeeds so the user isn't blocked.
+    if sys.platform.startswith("win"):
+        log.warning("Windows DPAPI could not encrypt the AI key; it is stored "
+                    "obfuscated only (basic protection)")
     return "b64:" + base64.b64encode(raw).decode("ascii")
 
 
@@ -190,9 +197,53 @@ def masked_key(plain: str) -> str:
     return f"{plain[:head]}{'•' * (n - head - tail)}{plain[-tail:]}"
 
 
-def is_strongly_protected() -> bool:
-    """True when the platform gives us OS-backed encryption (Windows DPAPI)."""
-    return sys.platform.startswith("win")
+PROTECTION_STRONG = "strong"     # sealed with Windows DPAPI ("dpapi:")
+PROTECTION_BASIC = "basic"       # only obfuscated ("b64:"), not encrypted
+PROTECTION_NONE = "none"         # no key saved
+
+
+def key_protection_status(stored: str | None) -> str:
+    """How a stored (sealed) key is ACTUALLY protected, judged from what was
+    written, not from the platform: ``"strong"`` for a DPAPI-sealed value,
+    ``"basic"`` for an obfuscated ``b64:`` one (macOS/Linux, or Windows when
+    DPAPI failed), ``"none"`` when nothing is saved."""
+    stored = (stored or "").strip()
+    if not stored:
+        return PROTECTION_NONE
+    if stored.startswith("dpapi:"):
+        return PROTECTION_STRONG
+    return PROTECTION_BASIC
+
+
+def is_strongly_protected(stored: str | None = None) -> bool:
+    """True when the saved key really is encrypted with Windows DPAPI.
+
+    Judged from the stored value (``stored``, or the saved setting when not
+    given). With no key saved yet it answers for the platform: Windows will
+    normally seal with DPAPI, other platforms only obfuscate."""
+    if stored is None:
+        try:
+            from mico360.config import settings
+            stored = settings.ai_api_key_sealed
+        except Exception:        # noqa: BLE001
+            stored = ""
+    status = key_protection_status(stored)
+    if status == PROTECTION_NONE:
+        return sys.platform.startswith("win")
+    return status == PROTECTION_STRONG
+
+
+def key_protection_note(stored: str | None = None) -> str:
+    """One plain sentence for the Settings page on how the key is stored."""
+    if is_strongly_protected(stored):
+        return ("Your API key is encrypted on this computer using Windows "
+                "account protection.")
+    if sys.platform.startswith("win"):
+        return ("Your API key is only obfuscated on this computer, not "
+                "encrypted: Windows account protection was unavailable when it "
+                "was saved. Enter and save the key again to retry.")
+    return ("Your API key is stored obfuscated on this computer (basic "
+            "protection on this platform).")
 
 
 # =====================================================================
@@ -350,6 +401,10 @@ def _request(cfg: AiConfig, path: str, payload=None, timeout=DEFAULT_TIMEOUT,
                 body = resp.read().decode("utf-8", errors="replace")
             return json.loads(body) if body.strip() else {}
         except urllib.error.HTTPError as exc:
+            ref = _correlation_id(exc)
+            if ref:
+                log.info("AI server answered HTTP %s (correlation id %s)",
+                         exc.code, ref)
             transient = (exc.code in RETRYABLE_STATUS and attempt < retries
                          and not (cancel is not None and cancel.is_set()))
             if transient:
@@ -398,8 +453,34 @@ def _request(cfg: AiConfig, path: str, payload=None, timeout=DEFAULT_TIMEOUT,
                           "sent. Re-paste the key in Settings → AI provider.")
 
 
+def _correlation_id(exc) -> str:
+    """The MICO360 platform's ``X-Mico-Correlation-Id`` for a failed request
+    ("" from servers that don't send one) — the reference its support asks for."""
+    try:
+        headers = getattr(exc, "headers", None)
+        ref = headers.get("X-Mico-Correlation-Id") if headers is not None else ""
+    except Exception:            # noqa: BLE001
+        return ""
+    ref = str(ref or "").strip()
+    return ref if re.fullmatch(r"[A-Za-z0-9\-_:.]{1,64}", ref) else ""
+
+
+def _wait_phrase(seconds: float) -> str:
+    s = max(1, int(round(seconds)))
+    if s < 90:
+        return f"about {s} second{'s' if s != 1 else ''}"
+    if s < 90 * 60:
+        return f"about {round(s / 60)} minutes"
+    return f"about {round(s / 3600)} hour{'s' if round(s / 3600) != 1 else ''}"
+
+
 def _http_message(exc, url: str) -> str:
-    """Turn an HTTP status into advice the user can act on."""
+    """Turn an HTTP status into advice the user can act on.
+
+    Follows the MICO360 API guide §8: the OpenAI envelope
+    ``{"error": {"message": …}}`` or the native ``{"error": "…"}`` supplies the
+    server's reason; ``Retry-After`` on a 429/503 says how long to wait; a
+    server fault (5xx) carries the correlation id support asks for."""
     code = getattr(exc, "code", 0)
     detail = ""
     try:
@@ -409,25 +490,43 @@ def _http_message(exc, url: str) -> str:
             if isinstance(obj.get("error"), dict) else str(obj.get("error", ""))
     except Exception:            # noqa: BLE001
         pass
+    detail = str(detail or "").strip()
+    retry_after = _retry_after_seconds(exc, fallback=0.0)
     hints = {
         400: "The request wasn't accepted." ,
         401: "The API key was rejected. Check you pasted the whole key and that "
              "it belongs to this server.",
-        403: "This key isn't allowed to use that capability.",
+        # From relay 2.6.4 a key can be limited to some models as well as to
+        # some capabilities (Vision, Chat…); both are refused with 403.
+        403: "This key isn't allowed to use that capability or model.",
         404: f"No API endpoint at {url}. The base URL usually needs the port and "
              "/v1 — for example https://ai.mico360.com:5310/v1",
-        413: "The document is too large for the AI server.",
-        429: "Rate limit or quota reached. Wait a moment and try again.",
+        # 32,000 characters per conversation, or the key's own context limit.
+        413: "Too much text for the AI server (or for this key's limit).",
+        429: ("Rate limit or quota reached. "
+              + (f"Wait {_wait_phrase(retry_after)} and try again."
+                 if retry_after > 0 else "Wait a moment and try again.")),
         502: "The AI job ran but failed on the server.",
-        503: "No AI node is free right now. Try again shortly.",
-        504: "The AI server timed out waiting for a node.",
+        # No node offers the capability (Retry-After 30), no node connected
+        # (Retry-After 60), or the model is unavailable with no alternative
+        # (no Retry-After) — the server's reason follows.
+        503: ("No AI node or model is available for this request right now."
+              + (f" Try again in {_wait_phrase(retry_after)}."
+                 if retry_after > 0 else "")),
+        504: "The AI server gave up waiting for the answer.",
     }
     msg = hints.get(code, f"The AI server returned HTTP {code}.")
-    return f"{msg} ({detail})" if detail else msg
+    msg = f"{msg} ({detail})" if detail else msg
+    ref = _correlation_id(exc)
+    if ref and code >= 500 and ref not in msg:
+        msg += f" Reference: {ref}."
+    return msg
 
 
 def list_models(cfg: AiConfig) -> list[str]:
-    """Model ids the key may use, in order, de-duplicated and free of blanks.
+    """Model ids the server offers now, in order, de-duplicated and free of
+    blanks. (On the MICO360 platform this is the platform's list, not filtered
+    by a key's *Allowed models* — a restricted key can still get 403.)
 
     A server that returns a whitespace-only or repeated id must not put an empty
     or duplicate entry in the dropdown. Raises AiError with a readable reason.
@@ -461,8 +560,11 @@ def test_connection(cfg: AiConfig) -> tuple[bool, str]:
         # Only the type: exception text may include request headers (the key).
         return False, f"Unexpected error ({type(exc).__name__})."
     if not models:
-        return True, ("Connected, but the server offers no models to this key. "
-                      "Ask an administrator to enable one.")
+        # An empty /v1/models means no node is online and accepting work, or
+        # every model is switched off — not something wrong with the key.
+        return True, ("Connected, but the server offers no models right now — "
+                      "no AI node may be online, or every model is switched "
+                      "off. Ask an administrator.")
     want = cfg.effective_model
     if want in models:
         return True, f"Connected. Using '{want}'. {len(models)} model(s) available."
@@ -471,6 +573,31 @@ def test_connection(cfg: AiConfig) -> tuple[bool, str]:
 
 
 _THINK_RE = re.compile(r"<think>.*?(</think>|$)", re.S | re.I)
+
+
+def _without_nul(messages: list[dict]) -> list[dict]:
+    """``messages`` with every NUL character (U+0000) removed from their text.
+
+    The MICO360 platform refuses a prompt containing one with 400 (relay
+    2.6.30), and text pulled from a PDF — or a UTF-16 .txt read as UTF-8 — can
+    carry them. They never mean anything to a model, so this is safe for any
+    provider. The caller's list is not changed."""
+    def clean(content):
+        if isinstance(content, str):
+            return content.replace("\x00", "")
+        if isinstance(content, list):
+            out = []
+            for part in content:
+                if isinstance(part, str):
+                    out.append(part.replace("\x00", ""))
+                elif isinstance(part, dict) and isinstance(part.get("text"), str):
+                    out.append({**part, "text": part["text"].replace("\x00", "")})
+                else:
+                    out.append(part)
+            return out
+        return content
+    return [{**m, "content": clean(m.get("content"))} if isinstance(m, dict) else m
+            for m in messages]
 
 
 def chat(cfg: AiConfig, messages: list[dict], timeout: int = DEFAULT_TIMEOUT,
@@ -485,11 +612,14 @@ def chat(cfg: AiConfig, messages: list[dict], timeout: int = DEFAULT_TIMEOUT,
     OpenAI-compatible server accepts it — a 400/422 is retried once without it.
     (JSON mode is deliberately not used: it sent small models into endless
     repetition.) A reasoning model's ``<think>…</think>`` preamble is removed.
+    NUL characters are dropped from the text sent. When the server answered
+    with another model than the one asked for, its ``warning`` is logged.
     """
     ok, why = cfg.is_usable()
     if not ok:
         raise AiError(why)
-    payload = {"model": cfg.effective_model, "messages": messages, "stream": False}
+    payload = {"model": cfg.effective_model, "messages": _without_nul(messages),
+               "stream": False}
     if max_tokens:
         payload["max_tokens"] = int(max_tokens)
     extras = {}
@@ -509,6 +639,12 @@ def chat(cfg: AiConfig, messages: list[dict], timeout: int = DEFAULT_TIMEOUT,
         text = data["choices"][0]["message"]["content"] or ""
     except (KeyError, IndexError, TypeError):
         raise AiError("The AI server's reply didn't contain any text.")
+    warning = data.get("warning") if isinstance(data, dict) else None
+    if warning:
+        # MICO360 (relay 1.4.6+): the model asked for was unavailable or
+        # failed, and another of the same kind answered — `model` names it.
+        log.warning("AI server: %s (answered by '%s')", str(warning)[:300],
+                    str(data.get("model") or "?")[:100])
     return _THINK_RE.sub("", str(text)).strip()
 
 

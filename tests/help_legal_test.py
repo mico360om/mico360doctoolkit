@@ -72,7 +72,7 @@ def main() -> int:
     from mico360.ui import help_page
     h = help_page._HELP_HTML
     coverage = {
-        "Explorer right-click menu": "MICO360 Toolkit" in h and "right-click" in h.lower(),
+        "Explorer right-click menu": "MICO360 Doc Toolkit" in h and "right-click" in h.lower(),
         "keyboard shortcuts (Ctrl+K/O/Enter/Esc)":
             all(k in h for k in ("Ctrl+K", "Ctrl+O", "Ctrl+Enter", "Esc")),
         "Ctrl+1..9 pinned tools": "Ctrl+1" in h,

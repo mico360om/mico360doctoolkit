@@ -1,4 +1,4 @@
-"""Explorer "MICO360 Toolkit" right-click integration.
+"""Explorer "MICO360 Doc Toolkit" right-click integration.
 
 Covers the command-line parsing, the per-file-type action map, the launch
 command, a real HKCU registry round-trip (against a throwaway sandbox key, never
@@ -113,7 +113,7 @@ def main() -> int:
     check("folder command passes the folder path (%V)",
           fcmd == '"APP.EXE" --tool pdf_compress -- "%V"')
 
-    # "Open with MICO360 Toolkit" — no --tool (auto-route)
+    # "Open with MICO360 Doc Toolkit" — no --tool (auto-route)
     ocmd = si.open_command('"APP.EXE"')
     check("open-with command carries no --tool (auto-route)",
           ocmd == '"APP.EXE" -- "%1"' and "--tool" not in ocmd)
@@ -146,7 +146,7 @@ def main() -> int:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, parent) as k:
                 mui = winreg.QueryValueEx(k, "MUIVerb")[0]
                 subc = winreg.QueryValueEx(k, "SubCommands")[0]
-            check("parent verb is titled 'MICO360 Toolkit'", mui == si.MENU_TITLE)
+            check("parent verb is titled 'MICO360 Doc Toolkit'", mui == si.MENU_TITLE)
             check("SubCommands is empty (=> cascade from nested shell)", subc == "")
             # Nested child verbs
             shell = rf"{parent}\shell"
@@ -188,7 +188,7 @@ def main() -> int:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, fdir) as k:
                 fmui = winreg.QueryValueEx(k, "MUIVerb")[0]
                 fsub = winreg.QueryValueEx(k, "SubCommands")[0]
-            check("folder parent verb titled 'MICO360 Toolkit', cascading",
+            check("folder parent verb titled 'MICO360 Doc Toolkit', cascading",
                   fmui == si.MENU_TITLE and fsub == "")
             fkids = []
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, rf"{fdir}\shell") as k:
@@ -209,7 +209,7 @@ def main() -> int:
                   and "%1" not in fchild_cmd, fchild_cmd)
             check("folder-background verb exists too", _key_exists(dir_parents[1]))
 
-            # --- "Open with MICO360 Toolkit" top-level verb ---
+            # --- "Open with MICO360 Doc Toolkit" top-level verb ---
             openkey = rf"{BASE}\.pdf\shell\{si.OPEN_KEY}"
             check("top-level 'Open with' verb registered on files",
                   _key_exists(openkey))
@@ -228,6 +228,21 @@ def main() -> int:
                 ofcmd = winreg.QueryValue(k, "")
             check("folder 'Open with' uses %V and no --tool",
                   "--tool" not in ofcmd and '"%V"' in ofcmd, ofcmd)
+
+            # --- self-heal: up to date → untouched; an old title → rewritten ---
+            check("menu is titled 'MICO360 Doc Toolkit' (the app's full name)",
+                  si.MENU_TITLE == "MICO360 Doc Toolkit"
+                  and si.registered_title(base=BASE) == "MICO360 Doc Toolkit",
+                  si.registered_title(base=BASE))
+            check("self_heal leaves an up-to-date menu alone",
+                  si.self_heal(base=BASE, launch_prefix='"APP.EXE"') == "ok")
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER,
+                                  rf"{BASE}\.pdf\shell\{si.PARENT_KEY}") as k:
+                winreg.SetValueEx(k, "MUIVerb", 0, winreg.REG_SZ, "MICO360 Toolkit")
+            healed = si.self_heal(base=BASE, launch_prefix='"APP.EXE"')
+            check("self_heal renames a menu registered with the old title",
+                  healed == "rewritten" and si.registered_title(base=BASE) == si.MENU_TITLE,
+                  f"{healed} / {si.registered_title(base=BASE)}")
         finally:
             si.unregister(base=BASE)
             # nuke the whole sandbox tree
@@ -389,7 +404,7 @@ def main() -> int:
         check("folder expansion skips non-matching file types",
               "ignore.png" not in fnames and "notes.txt" not in fnames)
 
-        # --- "Open with MICO360 Toolkit": no tool => auto-route ---
+        # --- "Open with MICO360 Doc Toolkit": no tool => auto-route ---
         # A single image, no tool -> an image tool opens with it loaded.
         openimg = Path(td) / "openme.png"
         Image.new("RGB", (12, 12), "white").save(str(openimg))

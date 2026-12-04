@@ -50,7 +50,6 @@ REQUIRED = [
 WIN_ONLY = {
     "win32com", "win32com.client", "pythoncom", "pywintypes",
     "win32file", "win32con", "win32security", "ntsecuritycon",
-    "docx2pdf",                  # drives Microsoft Word via COM
     "mico360.shell_integration",  # Explorer right-click menu (registry)
 }
 

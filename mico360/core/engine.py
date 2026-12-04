@@ -14,14 +14,17 @@ from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
 
 from mico360.core.tools import AGGREGATE, Tool
 from mico360.core.util import (
+    OutputGuard,
     ProcessError,
     auto_worker_count,
     begin_reservations,
-    discard_empty_reservations,
-    discard_reservations,
+    commit_reservations,
+    end_reservations,
     explain_failure,
+    gil_enabled,
     is_nonempty,
     require_free_space,
+    rollback_reservations,
     source_problem,
     terminate_child_processes,
     tidy_message,
@@ -37,6 +40,14 @@ _NEVER_EMPTY_EXTS = {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff",
                      ".gif", ".bmp", ".heic", ".heif", ".svg", ".docx", ".pptx",
                      ".xlsx"}
 
+# PyMuPDF is only safe to use from several threads because it holds the GIL
+# for each call. On a free-threaded Python with the GIL off, run one unit at a
+# time instead (see util.gil_enabled).
+_GIL = gil_enabled()
+if not _GIL:     # pragma: no cover - not a configuration we ship
+    log.warning("Python is running without the GIL — batches run one file at "
+                "a time, because PyMuPDF is not thread-safe without it.")
+
 
 @dataclass
 class UnitResult:
@@ -47,6 +58,7 @@ class UnitResult:
     skipped: bool = False
     sources: list[Path] = field(default_factory=list)   # input file(s) this unit covered
     index: int = -1                                      # position in the batch
+    warnings: list[str] = field(default_factory=list)    # done, but not all of it
 
 
 class _WorkerSignals(QObject):
@@ -57,7 +69,8 @@ class _WorkerSignals(QObject):
 
 class _Worker(QRunnable):
     def __init__(self, tool: Tool, item, out_dir: Path, options: dict,
-                 cancel: threading.Event, index: int = 0):
+                 cancel: threading.Event, index: int = 0,
+                 guard: OutputGuard | None = None):
         super().__init__()
         self.tool = tool
         self.item = item             # Path (per-file) or list[Path] (aggregate)
@@ -65,6 +78,10 @@ class _Worker(QRunnable):
         self.options = options
         self.cancel = cancel
         self.index = index
+        # Knows the batch's inputs and the output names already handed out, so
+        # no output lands on an input file or on another unit's output.
+        self.guard = guard or OutputGuard(item if isinstance(item, list) else [item])
+        self.warnings: list[str] = []
         self.signals = _WorkerSignals()
         if isinstance(item, list):
             self.label = f"{len(item)} files"
@@ -72,10 +89,12 @@ class _Worker(QRunnable):
             self.label = item.name
 
     def _make_report(self):
-        """A report callable that also carries ``.progress(current, total)`` and
-        ``.cancelled()`` attributes so processors can report fine-grained progress
-        and bail out promptly when the user cancels mid-run."""
+        """A report callable that also carries ``.progress(current, total)``,
+        ``.cancelled()`` and ``.warn(message)`` attributes so processors can
+        report fine-grained progress, bail out promptly when the user cancels
+        mid-run, and flag a result that only partly did what was asked."""
         sig, label, idx, cancel = self.signals, self.label, self.index, self.cancel
+        warnings = self.warnings
 
         def report(message):
             sig.log.emit(label, message)
@@ -84,19 +103,29 @@ class _Worker(QRunnable):
             frac = (current / total) if total else 0.0
             sig.progress.emit(idx, max(0.0, min(1.0, frac)))
 
+        def warn(message):
+            warnings.append(str(message))
+            sig.log.emit(label, f"Warning: {message}")
+
         report.progress = progress           # functions allow attribute assignment
         report.cancelled = cancel.is_set     # processors poll this in long loops
+        report.warn = warn
         return report
+
+    def _cancelled(self, srcs) -> UnitResult:
+        return UnitResult(self.label, False, skipped=True, message="Cancelled",
+                          sources=srcs, index=self.index)
 
     def run(self) -> None:
         srcs = list(self.item) if isinstance(self.item, list) else [self.item]
         if self.cancel.is_set():
-            self.signals.finished.emit(UnitResult(self.label, False, skipped=True,
-                                                  message="Cancelled", sources=srcs,
-                                                  index=self.index))
+            self.signals.finished.emit(self._cancelled(srcs))
             return
         report = self._make_report()
-        begin_reservations()           # track output placeholders for cleanup
+        # Track every output this unit is handed, so a failure or a cancel can
+        # be undone completely: partial files removed, replaced files put back.
+        begin_reservations(self.guard, owner=self.cancel)
+        committed = False
         try:
             # Low-storage guard: fail fast with a clear message instead of a
             # cryptic mid-write error (or a corrupt half-written file) when the
@@ -114,41 +143,47 @@ class _Worker(QRunnable):
                 why = source_problem(s, any_file)
                 if why:
                     raise ProcessError(why)
-            outputs = self.tool.runner(self.item, self.out_dir, self.options, report)
+            # A runner checks for cancel between its work steps, so one that
+            # returns normally has finished its work: that is a success even if
+            # Cancel was pressed meanwhile.
+            outputs = list(self.tool.runner(self.item, self.out_dir, self.options,
+                                            report) or [])
             # A binary output that is still 0 bytes means an engine failed
             # silently (the placeholder was never filled) — that's a failure,
-            # not a success.
-            empty = [o for o in (outputs or [])
-                     if Path(o).suffix.lower() in _NEVER_EMPTY_EXTS
-                     and not is_nonempty(o)]
+            # not a success, even when the unit's other outputs are fine.
             # (An empty *source* can legitimately give an empty result, e.g.
             # File Properties on a 0-byte file.)
-            if (outputs and len(empty) == len(outputs)
-                    and any(is_nonempty(s) for s in (srcs or []))):
-                raise ProcessError("The conversion produced an empty file — the "
-                                   "engine may have failed silently. Please try again.")
-            self.signals.finished.emit(UnitResult(self.label, True, outputs or [],
-                                                  sources=srcs, index=self.index))
+            empty = [o for o in outputs
+                     if Path(o).suffix.lower() in _NEVER_EMPTY_EXTS
+                     and not is_nonempty(o)]
+            if empty and any(is_nonempty(s) for s in srcs):
+                if len(empty) == len(outputs):
+                    raise ProcessError("The conversion produced an empty file — the "
+                                       "engine may have failed silently. Please "
+                                       "try again.")
+                raise ProcessError(
+                    f"{len(empty)} of the {len(outputs)} output files came out "
+                    f"empty (e.g. '{Path(empty[0]).name}') — the engine may have "
+                    "failed silently. Please try again.")
+            commit_reservations(outputs)     # drop the backups of replaced files
+            committed = True
+            self.signals.finished.emit(UnitResult(self.label, True, outputs,
+                                                  sources=srcs, index=self.index,
+                                                  warnings=list(self.warnings)))
         except ProcessError as exc:
+            rollback_reservations()          # incl. a half-written output
             if self.cancel.is_set():   # cancelled mid-loop -> skipped, not failed
-                discard_reservations()       # incl. a half-written output
-                self.signals.finished.emit(UnitResult(self.label, False, skipped=True,
-                                                      message="Cancelled", sources=srcs,
-                                                      index=self.index))
+                self.signals.finished.emit(self._cancelled(srcs))
                 return
-            discard_empty_reservations()
             log.warning("%s failed: %s", self.label, exc)
             self.signals.finished.emit(UnitResult(
                 self.label, False, message=tidy_message(str(exc), srcs),
                 sources=srcs, index=self.index))
         except Exception as exc:  # pragma: no cover - defensive
+            rollback_reservations()
             if self.cancel.is_set():   # cancelled mid-write -> skipped, not failed
-                discard_reservations()
-                self.signals.finished.emit(UnitResult(self.label, False, skipped=True,
-                                                      message="Cancelled", sources=srcs,
-                                                      index=self.index))
+                self.signals.finished.emit(self._cancelled(srcs))
                 return
-            discard_empty_reservations()
             # A locked, damaged or vanished file reads as that — not as
             # "Unexpected error: ValueError: document closed or encrypted".
             known = explain_failure(exc, srcs)
@@ -161,6 +196,50 @@ class _Worker(QRunnable):
                 self.label, False,
                 message=known or tidy_message(f"Unexpected error: {exc}", srcs),
                 sources=srcs, index=self.index))
+        finally:
+            if not committed:
+                rollback_reservations()      # e.g. a BaseException; no-op if done
+            end_reservations()
+
+
+_preloaded: set[str] = set()
+
+# Libraries with native code that the processors import lazily, per tool. The
+# first import used to happen inside a pool thread, and loading native code
+# there while the GUI thread ran Python's garbage collector now and then
+# crashed the process (access violations seen with cryptography via pypdf,
+# and with OpenCV via pdf2docx's table detection).
+_ALWAYS = ("pypdf", "cryptography.hazmat.primitives.ciphers")
+_OCR = ("numpy", "cv2", "onnxruntime", "rapidocr_onnxruntime")
+_PDF2DOCX = ("pdf2docx", "pdf2docx.converter", "pdf2docx.layout.Layout",
+             "pdf2docx.table.TablesConstructor", "pdf2docx.common.algorithm",
+             "pdf2docx.image.ImagesExtractor")
+_IMAGING = ("PIL.ImageCms", "pillow_heif")
+_PRELOAD = {
+    "pdf_convert": _PDF2DOCX + _OCR + ("docx", "pptx", "openpyxl", "pdfplumber"),
+    "pdf_ocr": _OCR + _IMAGING,
+    "to_markdown": ("docx", "pptx", "openpyxl", "pdfplumber"),
+    "office_to_pdf": ("docx", "reportlab", "reportlab.pdfgen.canvas"),
+    "image_compress": _IMAGING,
+    "image_convert": _IMAGING,
+    "image_resize": _IMAGING,
+    "image_watermark": _IMAGING,
+    "image_to_pdf": _IMAGING,
+    "image_to_svg": _IMAGING + ("vtracer",),
+}
+
+
+def _preload_libraries(tool_id: str = "") -> None:
+    """Import the libraries a run of ``tool_id`` needs — and their native code —
+    on the calling GUI thread, before any worker starts (once per module)."""
+    for name in _ALWAYS + _PRELOAD.get(tool_id, ()):
+        if name in _preloaded:
+            continue
+        _preloaded.add(name)
+        try:
+            __import__(name)
+        except Exception:            # optional / not installed: the tool reports it
+            pass
 
 
 class BatchController(QObject):
@@ -180,6 +259,7 @@ class BatchController(QObject):
         # Auto (0) scales with CPU *and* available RAM so heavy tools don't
         # thrash or OOM a low-resource machine; an explicit setting wins.
         self.pool.setMaxThreadCount(
+            1 if not _GIL else
             max_workers if max_workers > 0 else auto_worker_count())
         self._cancel = threading.Event()
         self._total = 0
@@ -196,9 +276,10 @@ class BatchController(QObject):
     def cancel(self) -> None:
         """Stop the run: queued files are skipped at once, running ones stop at
         their next check, and helper processes (Ghostscript, LibreOffice) are
-        killed rather than left to finish a multi-minute job on their own."""
+        killed rather than left to finish a multi-minute job on their own.
+        Only THIS batch's helpers: other tool pages may be running their own."""
         self._cancel.set()
-        terminate_child_processes()
+        terminate_child_processes(self._cancel)
 
     @property
     def running(self) -> bool:
@@ -222,14 +303,19 @@ class BatchController(QObject):
         if self._total == 0:
             self._emit_summary()
             return
+        _preload_libraries(getattr(tool, "id", ""))
         # Let processors adjust output naming when writing next to the source.
         options = {**options, "same_as_source": same_as_source}
+        # Shared by every unit: no output may land on ANY input of the batch,
+        # nor on an output another unit of the batch was already given.
+        guard = OutputGuard(inputs)
         for i, item in enumerate(units):
             if same_as_source:
                 base = item.parent if isinstance(item, Path) else item[0].parent
             else:
                 base = out_dir
-            worker = _Worker(tool, item, base, dict(options), self._cancel, index=i)
+            worker = _Worker(tool, item, base, dict(options), self._cancel, index=i,
+                             guard=guard)
             worker.signals.log.connect(self.log)
             worker.signals.progress.connect(self._on_unit_progress)
             worker.signals.finished.connect(self._on_unit_done)
@@ -272,6 +358,10 @@ class BatchController(QObject):
             "outputs": list(self._outputs),
             "errors": [(r.label, r.message) for r in self._results
                        if not r.ok and not r.skipped],
+            # Units that succeeded but couldn't do everything asked of them.
+            "warned": sum(1 for r in self._results if r.ok and r.warnings),
+            "warnings": [(r.label, w) for r in self._results if r.ok
+                         for w in r.warnings],
             "cancelled": self._cancel.is_set(),
         }
         self.finished.emit(summary)

@@ -318,8 +318,8 @@ def verify_pdf_integrity(src_path, out_path, mode: str = "strict", report=None,
                     if ha != hb:
                         diffs.append(f"page {i + 1}: image data changed")
                 if render_check:
-                    ra = hashlib.sha1(pa.get_pixmap(dpi=100).samples).hexdigest()
-                    rb = hashlib.sha1(pb.get_pixmap(dpi=100).samples).hexdigest()
+                    ra = hashlib.sha1(pa.get_pixmap(dpi=_fit_render_dpi(pa, 100)).samples).hexdigest()
+                    rb = hashlib.sha1(pb.get_pixmap(dpi=_fit_render_dpi(pb, 100)).samples).hexdigest()
                     if ra != rb:
                         diffs.append(f"page {i + 1}: rendered appearance changed")
             if report is not None:
@@ -522,6 +522,9 @@ def pdf_merge(srcs: list[Path], out_dir: Path, opt: dict, report: Report) -> lis
     meta = _string_metadata(readers[0][1])   # title/author of the first file
     if meta:
         writer.add_metadata(meta)
+    # Attachments from every file, the first file's XMP, and each file's page
+    # labels — a plain append() drops all three.
+    _carry_document_parts(writer, [(r, list(range(len(r.pages)))) for _s, r in readers])
     with open(out, "wb") as fh:
         writer.write(fh)
     report(f"Merged {len(srcs)} files / {total} pages → {out.name}")
@@ -563,12 +566,14 @@ def pdf_split(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Path]
     elif mode == "every_n":
         step = max(1, int(opt.get("every_n", 1)))
         for start in range(0, n, step):
+            _check_cancel(report)
             idx = list(range(start, min(start + step, n)))
             write_pages(idx, f"p{idx[0] + 1}-{idx[-1] + 1}")
             _progress(report, idx[-1] + 1, n)
     elif mode == "ranges":
         ranges = _parse_ranges(opt.get("ranges", ""), n)
         for j, (label, idx) in enumerate(ranges):
+            _check_cancel(report)
             write_pages(idx, label)
             _progress(report, j + 1, len(ranges) or 1)
         if not outputs:
@@ -677,8 +682,9 @@ def _page_set(spec: str, n: int, default_all: bool = False) -> set:
 # =========================================================================
 def _subset_writer(reader, pages: list[int]):
     """A writer holding ``pages`` of ``reader`` in the given order (duplicates
-    allowed), keeping the bookmarks that point at those pages and the document
-    metadata — a bare add_page() loop silently dropped both."""
+    allowed), keeping the bookmarks that point at those pages, the document
+    metadata (Info and XMP), embedded attachments and the pages' labels — a
+    bare add_page() loop silently dropped all of them."""
     from pypdf import PdfWriter
     writer = PdfWriter()
     try:
@@ -690,7 +696,178 @@ def _subset_writer(reader, pages: list[int]):
     meta = _string_metadata(reader)
     if meta:
         writer.add_metadata(meta)
+    _carry_document_parts(writer, [(reader, list(pages))])
     return writer
+
+
+# --- document-level parts a page-by-page rebuild would lose ------------------
+_LABEL_STYLES = ("/D", "/R", "/r", "/A", "/a")
+
+
+def _label_rules(reader) -> list[tuple[int, dict]]:
+    """The /PageLabels number tree as sorted (first page index, label dict)."""
+    try:
+        tree = reader.trailer["/Root"].get("/PageLabels")
+    except Exception:
+        return []
+    if tree is None:
+        return []
+    rules: list[tuple[int, dict]] = []
+    stack, seen = [tree.get_object()], set()
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        nums = node.get("/Nums")
+        if nums is not None:
+            nums = nums.get_object()
+            for k in range(0, len(nums) - 1, 2):
+                try:
+                    rules.append((int(nums[k]), nums[k + 1].get_object()))
+                except Exception:
+                    pass
+        for kid in node.get("/Kids", []) or []:
+            stack.append(kid.get_object())
+    return sorted(rules, key=lambda r: r[0])
+
+
+def _page_label_spec(rules, index: int):
+    """(style, prefix, number) of page ``index`` (0-based) under ``rules``;
+    ``None`` style means 'prefix only'. Pages before the first rule have no
+    label, which readers show as the page number."""
+    rule = None
+    for start, d in rules:
+        if start <= index:
+            rule = (start, d)
+        else:
+            break
+    if rule is None:
+        return ("/D", None, index + 1)
+    start, d = rule
+    style = d.get("/S")
+    style = str(style) if style is not None and str(style) in _LABEL_STYLES else None
+    prefix = d.get("/P")
+    prefix = str(prefix) if prefix is not None else None
+    try:
+        first = max(1, int(d.get("/St", 1)))
+    except Exception:
+        first = 1
+    if style is None and prefix is None:
+        style = "/D"
+    return (style, prefix, first + (index - start))
+
+
+def _embedded_files(reader) -> list[tuple[str, object]]:
+    """(name, file specification) pairs from the /EmbeddedFiles name tree."""
+    try:
+        names = reader.trailer["/Root"].get("/Names")
+        tree = names.get_object().get("/EmbeddedFiles") if names is not None else None
+    except Exception:
+        return []
+    if tree is None:
+        return []
+    out: list[tuple[str, object]] = []
+    stack, seen = [tree.get_object()], set()
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        arr = node.get("/Names")
+        if arr is not None:
+            arr = arr.get_object()
+            for k in range(0, len(arr) - 1, 2):
+                out.append((str(arr[k]), arr[k + 1]))
+        for kid in node.get("/Kids", []) or []:
+            stack.append(kid.get_object())
+    return out
+
+
+def _clone_into(obj, writer):
+    """``obj`` copied into ``writer``; an indirect reference when it was one."""
+    try:
+        c = obj.clone(writer)
+    except Exception:
+        c = obj.get_object().clone(writer)
+    ref = getattr(c, "indirect_reference", None)
+    return ref if ref is not None else c
+
+
+def _carry_document_parts(writer, sources) -> None:
+    """Copy what lives at document level — not on pages — into ``writer``:
+    embedded attachments (with their descriptions and dates), the XMP metadata
+    stream and the catalog's associated files of the FIRST source, and page
+    labels remapped to where each page now sits.
+
+    ``sources`` is a list of (reader, [page indices in output order]); their
+    pages appear in ``writer`` in that order, one source after the other. Any
+    part that can't be copied is skipped — the pages themselves are never at
+    risk."""
+    from pypdf.generic import (ArrayObject, DictionaryObject, NameObject,
+                               create_string_object)
+    root = writer._root_object
+    first_reader = sources[0][0] if sources else None
+
+    # XMP metadata and associated files (/AF, PDF/A-3) of the first document.
+    for key in ("/Metadata", "/AF"):
+        try:
+            val = first_reader.trailer["/Root"].get(key) if first_reader else None
+            if val is not None and key not in root:
+                root[NameObject(key)] = _clone_into(val, writer)
+        except Exception:
+            log.debug("couldn't carry %s", key, exc_info=True)
+
+    # Embedded attachments from every source; a repeated name gets " (2)" etc.
+    try:
+        entries, used = [], set()
+        for reader, _pages in sources:
+            for name, spec in _embedded_files(reader):
+                base, k, final = name, 2, name
+                while final in used:
+                    final = f"{base} ({k})"
+                    k += 1
+                used.add(final)
+                entries.append((final, _clone_into(spec, writer)))
+        if entries:
+            entries.sort(key=lambda e: e[0])
+            arr = ArrayObject()
+            for name, spec in entries:
+                arr.append(create_string_object(name))
+                arr.append(spec)
+            names = root.get("/Names")
+            names = names.get_object() if names is not None else None
+            if names is None:
+                names = DictionaryObject()
+                root[NameObject("/Names")] = writer._add_object(names)
+            names[NameObject("/EmbeddedFiles")] = writer._add_object(
+                DictionaryObject({NameObject("/Names"): arr}))
+    except Exception:
+        log.debug("couldn't carry attachments", exc_info=True)
+
+    # Page labels: each output page keeps the label it had in its source.
+    try:
+        specs, any_labels = [], False
+        for reader, pages in sources:
+            rules = _label_rules(reader)
+            any_labels = any_labels or bool(rules)
+            specs.extend(_page_label_spec(rules, i) for i in pages)
+        if any_labels and specs:
+            if "/PageLabels" in root:
+                del root["/PageLabels"]
+            run_start = 0
+            for i in range(1, len(specs) + 1):
+                prev = specs[i - 1]
+                if i < len(specs):
+                    cur = specs[i]
+                    if cur[0] == prev[0] and cur[1] == prev[1] and cur[2] == prev[2] + 1:
+                        continue
+                style, prefix, num = specs[run_start]
+                writer.set_page_label(run_start, i - 1, style=style, prefix=prefix,
+                                      start=num)
+                run_start = i
+    except Exception:
+        log.debug("couldn't carry page labels", exc_info=True)
 
 
 def pdf_organize(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Path]:
@@ -800,6 +977,7 @@ def _organize_visual(src: Path, out_dir: Path, opt: dict, report: Report,
     outputs: list[Path] = []
     done = 0
     for part, g in enumerate(groups, start=1):
+        _check_cancel(report)
         # A fresh reader per output keeps per-page rotation from leaking across
         # files when the same source page appears more than once.
         rg = PdfReader(str(src))
@@ -1064,14 +1242,17 @@ def pdf_to_word(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pat
                             numbered=opt.get("same_as_source", False))
 
     # Scanned / image-only PDF + OCR enabled -> recognise text into a docx.
+    image_pages: list[int] = []
+    npages = 0
     if bool(opt.get("ocr", False)):
         import fitz
         doc = fitz.open(src)
         try:
-            has_any_text = any(_page_has_text(p) for p in doc)
+            npages = doc.page_count
+            image_pages = [i for i, p in enumerate(doc) if not _page_has_text(p)]
         finally:
             doc.close()
-        if not has_any_text:
+        if npages and len(image_pages) == npages:
             _ocr_pdf_to_docx(src, out, report, str(opt.get("ocr_lang", "latin")))
             return [out]
 
@@ -1087,7 +1268,88 @@ def pdf_to_word(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pat
         cv.close()
     if not is_nonempty(out):
         raise ProcessError("Conversion produced no output.")
+    if image_pages:
+        # Mixed document: some pages are scans. pdf2docx keeps them as pictures;
+        # recognise their text too so it's editable/searchable in Word.
+        lang = str(opt.get("ocr_lang", "latin"))
+        report(f"OCR {len(image_pages)} image-only page(s)…")
+        try:
+            page_lines = _ocr_pages_concurrent(src, image_pages, report, lang=lang)
+            _docx_add_ocr_text(out, page_lines, npages, _ocr_lang_is_rtl(lang), report)
+        except Exception as exc:            # noqa: BLE001
+            _check_cancel(report)           # a cancel still stops the batch
+            if isinstance(exc, ProcessError) and str(exc) == "Cancelled":
+                raise
+            # The layout conversion already worked: keep it, scans as pictures.
+            log.warning("OCR of image-only pages failed", exc_info=True)
+            report(f"Couldn't OCR the image-only page(s) ({exc}) — they are kept "
+                   "as pictures.")
+        else:
+            report(f"{len(image_pages)} image-only page(s) were OCR'd.")
     return [out]
+
+
+def _docx_add_ocr_text(out: Path, page_lines: dict, npages: int, rtl: bool,
+                       report: Report) -> None:
+    """Add OCR'd text for some pages to a pdf2docx-made .docx.
+
+    pdf2docx starts every PDF page with a "new page" section break, so when the
+    number of those matches the PDF's page count the text goes at the end of
+    its own page, under that page's picture (with a short italic label). If
+    the mapping can't be trusted (e.g. pdf2docx skipped a page), the text is
+    appended at the end instead, labelled "Page N (recognised text)" so it is
+    never put on the wrong page silently."""
+    import docx
+    from docx.oxml.ns import qn
+
+    document = docx.Document(str(out))
+    body = document.element.body
+    sects = body.xpath("./w:p/w:pPr/w:sectPr | ./w:sectPr")
+
+    def new_page(sp) -> bool:
+        t = sp.find(qn("w:type"))
+        v = t.get(qn("w:val")) if t is not None else None
+        return v in (None, "nextPage", "evenPage", "oddPage")
+
+    ends = [sects[k - 1] for k in range(1, len(sects)) if new_page(sects[k])]
+    if sects:
+        ends.append(sects[-1])
+    mapped = len(ends) == npages
+
+    def make_paras(i: int, label: str) -> list:
+        paras = _rows_to_paragraphs(_ocr_rows(page_lines.get(i, []), rtl=rtl))
+        made = []
+        lp = document.add_paragraph()
+        lp.add_run(label).italic = True
+        made.append(lp._p)
+        for text in (paras or ["(No text recognised on this page.)"]):
+            made.append(document.add_paragraph(text)._p)
+        return made
+
+    for i in sorted(page_lines):
+        if mapped:
+            made = make_paras(i, f"Text recognised on page {i + 1}:")
+            end = ends[i]
+            if end.getparent() is body:
+                continue                     # last page: already at the end
+            holder = end.getparent().getparent()       # the w:p carrying the break
+            if not holder.findall(qn("w:r")):
+                for p in made:               # empty break paragraph: go before it
+                    holder.addprevious(p)
+            else:
+                anchor = holder              # break paragraph has content: go
+                for p in made:               # after it and move the break along
+                    anchor.addnext(p)
+                    anchor = p
+                end.getparent().remove(end)
+                made[-1].get_or_add_pPr().append(end)
+        else:
+            document.add_page_break()
+            make_paras(i, f"Page {i + 1} (recognised text)")
+    if not mapped:
+        report("Couldn't match Word pages to PDF pages — recognised text was "
+               "added at the end of the document.")
+    document.save(str(out))
 
 
 def _ocr_pdf_to_docx(src: Path, out: Path, report: Report,
@@ -1143,6 +1405,32 @@ _ocr_engine_lock = threading.Lock()
 # requirement, not an optimisation. Unused on CPU (which is thread-safe).
 _ocr_infer_lock = threading.Lock()
 _ocr_active_provider = "CPU"   # set when the engine is built; for status reporting
+# The effective GPU choice (user preference AND DirectML present) the cached
+# engines were built with. When the setting changes, the cache is dropped and
+# engines are rebuilt on next use — no restart needed (see _make_ocr_engine).
+_ocr_engines_gpu: bool | None = None
+# Every DirectML-backed session wrapper that is still alive. RapidOCR builds
+# three sessions per engine (detector / classifier / recogniser) and each falls
+# back to the CPU on its own, so "one session fell back" must NOT be read as
+# "the GPU is no longer in use": while any session here is still on DirectML,
+# inference stays serialised (see _ocr_must_serialise).
+import weakref as _weakref  # noqa: E402  (only used for the set below)
+_ocr_gpu_sessions = _weakref.WeakSet()
+
+
+def _ocr_gpu_sessions_live() -> bool:
+    """True while any OCR session is still running on DirectML."""
+    try:
+        return any(not s._on_cpu for s in list(_ocr_gpu_sessions))
+    except Exception:          # never let a bookkeeping error unlock the GPU
+        return True
+
+
+def _ocr_must_serialise() -> bool:
+    """Inference must take ``_ocr_infer_lock`` (and pages run one at a time)
+    whenever a DirectML session could be Run() — concurrent Run() on DirectML
+    crashes the process."""
+    return _ocr_active_provider != "CPU" or _ocr_gpu_sessions_live()
 
 
 def _ocr_gpu_preference() -> bool:
@@ -1174,6 +1462,7 @@ class _GpuFallbackSession:
         self._sess = sess
         self._make_cpu = make_cpu
         self._on_cpu = False
+        _ocr_gpu_sessions.add(self)
 
     def run(self, *a, **kw):
         try:
@@ -1186,7 +1475,11 @@ class _GpuFallbackSession:
                         exc_info=True)
             self._sess = self._make_cpu()
             self._on_cpu = True
-            _ocr_active_provider = "CPU"
+            _ocr_gpu_sessions.discard(self)
+            # Only report "CPU" once no session is left on the GPU: the other
+            # sessions of this engine may still be on DirectML.
+            if not _ocr_gpu_sessions_live():
+                _ocr_active_provider = "CPU"
             return self._sess.run(*a, **kw)
 
     def __getattr__(self, name):
@@ -1214,6 +1507,11 @@ def _patch_rapidocr_gpu() -> None:
 
     def _make_session(model_path, sess_options=None, providers=None, **kw):
         global _ocr_active_provider
+        if not _ocr_gpu_preference():
+            # GPU OCR was switched off after the patch went in: build exactly
+            # what RapidOCR asked for (CPU), so the setting applies right away.
+            return _real_session(model_path, sess_options=sess_options,
+                                 providers=providers, **kw)
         if sess_options is not None:
             # DirectML requires a non-mem-pattern, sequential session.
             try:
@@ -1257,15 +1555,27 @@ def _make_ocr_engine(lang: str = "latin", report=None, is_cancelled=None):
 
     If the machine has a usable GPU and the user hasn't disabled it, the ONNX
     models run on the GPU via DirectML (with CPU fallback); otherwise plain CPU.
-    The decision is made fresh from the running machine — never hard-coded."""
-    global _ocr_active_provider
+    The decision is made fresh from the running machine — never hard-coded.
+    Changing the GPU setting takes effect on the next file: engines built for
+    the other setting are dropped and rebuilt (no restart needed)."""
+    global _ocr_active_provider, _ocr_engines_gpu
     from mico360.core import ocr_models
 
     lang_id = ocr_models.language(lang).id
+    want_gpu = bool(_ocr_gpu_preference() and _dml_available())
     cached = _ocr_engines.get(lang_id)
-    if cached is not None:
+    if cached is not None and _ocr_engines_gpu == want_gpu:
         return cached
     with _ocr_engine_lock:
+        if _ocr_engines_gpu != want_gpu:
+            if _ocr_engines:
+                log.info("GPU OCR setting changed; rebuilding the OCR engine(s)")
+            # Safe while OCR is running: a page being read right now holds its
+            # own reference to the old engine and finishes on it (its DirectML
+            # sessions stay tracked, so inference stays serialised until they
+            # are gone); every later file gets an engine for the new setting.
+            _ocr_engines.clear()
+            _ocr_engines_gpu = want_gpu
         cached = _ocr_engines.get(lang_id)
         if cached is not None:
             return cached
@@ -1276,11 +1586,11 @@ def _make_ocr_engine(lang: str = "latin", report=None, is_cancelled=None):
                 "OCR engine is not available in this build. " + str(exc))
         if not _ocr_engines:
             _ocr_active_provider = "CPU"
-        if _ocr_gpu_preference() and _dml_available():
+        if want_gpu:
             _patch_rapidocr_gpu()
         engine = RapidOCR()
         # Provision + swap in a non-Latin language pack (downloads on first use).
-        pack = ocr_models.ensure_language(lang_id, report, is_cancelled)
+        pack = ocr_models.ensure_language(lang_id, report, is_cancelled or getattr(report, "cancelled", None))
         if pack is not None:
             from rapidocr_onnxruntime.ch_ppocr_v3_rec import TextRecognizer
             engine.text_recognizer = TextRecognizer({
@@ -1306,36 +1616,169 @@ def ocr_active_provider() -> str:
     return _ocr_active_provider
 
 
-def _remove_invisible_text(page) -> int:
+_TEXT_SHOW_OPS = {b"Tj", b"TJ", b"'", b'"'}
+# Operators that set the text position from the line matrix — after one of
+# these, where earlier text ended no longer matters.
+_TEXT_LINE_OPS = {b"Td", b"TD", b"T*", b"Tm", b"'", b'"', b"BT", b"ET"}
+
+
+def _strip_invisible_ops(data: bytes, tr: int = 0, on_do=None):
+    """Drop the text-showing operators that draw with text render mode 3
+    (invisible) from a content stream. ``tr`` is the render mode in force on
+    entry (a form inherits its caller's); ``on_do(name, tr)`` is called for
+    every ``Do``. Nothing else changes: drawing, images, visible text and the
+    text state stay as they are. A hidden string directly followed — on the
+    same line — by visible text is kept, because removing it would shift that
+    visible text. Returns ``(new_bytes or None if unchanged, count)``."""
+    from pypdf.generic import ContentStream, DecodedStreamObject
+    s = DecodedStreamObject()
+    s.set_data(data)
+    cs = ContentStream(s, None)
+    ops = cs.operations
+    trs: list[int] = []
+    stack: list[int] = []
+    for operands, op in ops:
+        if op == b"q":
+            stack.append(tr)
+        elif op == b"Q":
+            if stack:
+                tr = stack.pop()
+        elif op == b"Tr" and operands:
+            try:
+                tr = int(operands[0])
+            except (TypeError, ValueError):
+                pass
+        elif op == b"Do" and on_do is not None and operands:
+            on_do(str(operands[0]), tr)
+        trs.append(tr)
+    # visible_next[i]: visible text follows op i on the same line (before any
+    # operator that re-positions from the line start) — scanned back to front.
+    visible_next = [False] * len(ops)
+    follows = False
+    for i in range(len(ops) - 1, -1, -1):
+        visible_next[i] = follows
+        op = ops[i][1]
+        if op in _TEXT_LINE_OPS:
+            follows = False
+        elif op in (b"Tj", b"TJ") and trs[i] != 3:
+            follows = True
+    new_ops, removed = [], 0
+    for i, (operands, op) in enumerate(ops):
+        if op in _TEXT_SHOW_OPS and trs[i] == 3:
+            if not visible_next[i]:
+                removed += 1
+                if op == b"'":            # ' = T* + Tj: keep the line move
+                    new_ops.append(([], b"T*"))
+                elif op == b'"':          # " = Tw, Tc, T* + Tj
+                    if len(operands) >= 3:
+                        new_ops.append(([operands[0]], b"Tw"))
+                        new_ops.append(([operands[1]], b"Tc"))
+                    new_ops.append(([], b"T*"))
+                continue
+        new_ops.append((operands, op))
+    if not removed:
+        return None, 0
+    cs.operations = new_ops
+    return cs.get_data(), removed
+
+
+def _form_page_users(doc) -> dict:
+    """xref of each Form XObject -> how many pages use it (directly or nested)."""
+    users: dict = {}
+    for p in doc:
+        try:
+            for x in {xo[0] for xo in p.get_xobjects()}:
+                users[x] = users.get(x, 0) + 1
+        except Exception:
+            log.debug("could not list form xobjects", exc_info=True)
+    return users
+
+
+def _remove_invisible_text(page, form_users: dict | None = None) -> int:
     """Delete the page's *invisible* text (render mode 3 — what OCR adds on top
-    of a scan) so the page can be recognised again. Visible text is never
-    touched. Returns how many text spans were removed."""
-    import fitz
+    of a scan) so the page can be recognised again. Only the text-showing
+    operators drawn in render mode 3 are dropped from the page's content (and
+    from Form XObjects used by this page alone); visible text, drawings,
+    images and annotations — including pending Redact annotations — are never
+    touched. Returns how many text-showing operators were removed."""
     try:
-        spans = [s for s in page.get_texttrace() if s.get("type") == 3]
+        if not any(s.get("type") == 3 for s in page.get_texttrace()):
+            return 0
     except Exception:
         log.debug("text trace unavailable", exc_info=True)
         return 0
-    if not spans:
-        return 0
-    for s in spans:
-        page.add_redact_annot(fitz.Rect(s["bbox"]))
-    kw = {"images": fitz.PDF_REDACT_IMAGE_NONE}
-    if hasattr(fitz, "PDF_REDACT_LINE_ART_NONE"):
-        kw["graphics"] = fitz.PDF_REDACT_LINE_ART_NONE
+    doc = page.parent
     try:
-        page.apply_redactions(**kw)
-    except TypeError:
-        page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE)
-    return len(spans)
+        forms: dict = {}
+        for xref, name, invoker, _bbox in page.get_xobjects():
+            forms.setdefault(invoker, {})[name] = xref
+    except Exception:
+        forms = {}
+    if forms and form_users is None:
+        form_users = _form_page_users(doc)
+    done: set = set()
+    total = [0]
+
+    def process(data: bytes, tr: int, invoker: int):
+        def on_do(name, tr_now):
+            xref = forms.get(invoker, {}).get(name.lstrip("/"))
+            # A form shared with other pages is left alone: changing it would
+            # strip their text layer too.
+            if xref is None or xref in done or (form_users or {}).get(xref, 0) > 1:
+                return
+            done.add(xref)
+            try:
+                new = process(doc.xref_stream(xref) or b"", tr_now, xref)
+                if new is not None:
+                    for key in ("Filter", "DecodeParms"):
+                        doc.xref_set_key(xref, key, "null")
+                    doc.update_stream(xref, new)
+            except Exception:
+                log.debug("could not clean form xobject %s", xref, exc_info=True)
+        new, n = _strip_invisible_ops(data, tr, on_do)
+        total[0] += n
+        return new
+
+    try:
+        new = process(page.read_contents() or b"", 0, 0)
+        if new is not None:
+            # A fresh stream for this page only: the old ones may be shared.
+            xref = doc.get_new_xref()
+            doc.update_object(xref, "<<>>")
+            doc.update_stream(xref, new)
+            doc.xref_set_key(page.xref, "Contents", f"{xref} 0 R")
+    except Exception:
+        log.debug("could not remove the invisible text layer", exc_info=True)
+        return 0
+    return total[0]
 
 
-def _page_has_text(page, threshold: int = 8) -> bool:
+def _hidden_text_chars(page) -> int:
+    """How many characters the page draws invisibly (render mode 3)."""
+    try:
+        return sum(len(s.get("chars", ())) for s in page.get_texttrace()
+                   if s.get("type") == 3)
+    except Exception:
+        log.debug("text trace unavailable", exc_info=True)
+        return 0
+
+
+def _page_has_text(page, threshold: int = 8, visible_only: bool = False) -> bool:
     """True if the page is already searchable. A scanned page that merely
     carries a small text stamp (fax header line, Bates number, "Page 3 of 9")
     still needs OCR, so a short text on a page that is mostly one big image
-    doesn't count."""
-    txt = page.get_text("text").strip()
+    doesn't count. With ``visible_only`` an invisible (OCR) text layer is
+    ignored: "would this page still count as text without its old layer?"."""
+    if visible_only:
+        try:
+            txt = "".join(chr(c[0]) for s in page.get_texttrace()
+                          if s.get("type") != 3 for c in s.get("chars", ())
+                          if c[0] > 0).strip()
+        except Exception:
+            log.debug("text trace unavailable", exc_info=True)
+            return True                  # can't tell: treat it as real text
+    else:
+        txt = page.get_text("text").strip()
     if len(txt) < threshold:
         return False
     if len(txt) >= 200:                  # real body text
@@ -1344,13 +1787,8 @@ def _page_has_text(page, threshold: int = 8) -> bool:
     # page is already searchable, however few words it has. (Without this, a
     # short OCR'd page looked like "a scan with a stamp" and OCR ran again,
     # doubling the text layer.)
-    try:
-        hidden = sum(len(s.get("chars", ())) for s in page.get_texttrace()
-                     if s.get("type") == 3)
-        if hidden >= threshold:
-            return True
-    except Exception:
-        log.debug("text trace unavailable", exc_info=True)
+    if not visible_only and _hidden_text_chars(page) >= threshold:
+        return True
     try:
         import fitz
         area = abs(page.rect)
@@ -1534,6 +1972,10 @@ def _render_page_image(page, dpi: int = _OCR_DPI):
     import numpy as np
 
     dpi = _clampi(dpi, 72, 600, _OCR_DPI)
+    fit = _fit_render_dpi(page, dpi)        # a huge page: fewer dpi, not GBs
+    if fit < dpi:
+        log.warning("OCR: page is very large — rendering at %d dpi instead of %d", fit, dpi)
+        dpi = fit
     pix = page.get_pixmap(dpi=dpi)
     img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
     if pix.n == 4:
@@ -1631,7 +2073,7 @@ def _ocr_image_lines(engine, img, dpi: int,
     resource anyway, so this costs no real throughput. CPU inference is
     thread-safe and stays fully concurrent.
     """
-    if ocr_active_provider() != "CPU":
+    if _ocr_must_serialise():
         with _ocr_infer_lock:
             result, factor = _ocr_run_adaptive(engine, img)
     else:
@@ -1692,8 +2134,9 @@ def _ocr_pages_concurrent(src: Path, indices: list[int],
     # On the GPU, run one page at a time: DirectML ONNX sessions are NOT safe for
     # concurrent Run() across threads (it crashes), and the GPU is the serial
     # resource anyway — serial GPU is still far faster than concurrent CPU.
-    # CPU keeps its multi-thread speedup.
-    if ocr_active_provider() != "CPU":
+    # CPU keeps its multi-thread speedup. (Checked per session: after a partial
+    # fallback some of the engine's sessions may still be on DirectML.)
+    if _ocr_must_serialise():
         workers = 1
     # Each concurrent CPU inference needs its own working memory (large pages at
     # 300-400 dpi): don't start more than the free RAM comfortably allows.
@@ -1841,14 +2284,34 @@ def _rows_to_paragraphs(rows: list[tuple[str, float, float, float]]) -> list[str
 # =========================================================================
 # PDF → PowerPoint  (one slide per page)
 # =========================================================================
+_PPTX_MIN_PT, _PPTX_MAX_PT = 72.0, 56 * 72.0    # PowerPoint: slides are 1–56 inches
+
+
+def _pptx_slide_size_pt(w: float, h: float) -> tuple[float, float]:
+    """A slide size (points) PowerPoint accepts for a w×h-point page: scaled as
+    a whole to fit 1–56 inches, keeping the shape; only an extreme shape (more
+    than 56:1) is squared off at the limits."""
+    w, h = max(1.0, float(w)), max(1.0, float(h))
+    k = 1.0
+    if max(w, h) > _PPTX_MAX_PT:
+        k = _PPTX_MAX_PT / max(w, h)
+    if min(w, h) * k < _PPTX_MIN_PT:
+        k = _PPTX_MIN_PT / min(w, h)
+    return (min(_PPTX_MAX_PT, max(_PPTX_MIN_PT, w * k)),
+            min(_PPTX_MAX_PT, max(_PPTX_MIN_PT, h * k)))
+
+
 def pdf_to_pptx(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Path]:
     """Turn each PDF page into a slide.
 
     ``mode`` controls how:
       * ``auto``  (default) — extract editable text boxes where the page has a
-        real text layer; for image-only / scanned pages, OCR them (if enabled)
-        or drop in the rendered page image so the slide is never empty.
-      * ``text``  — editable text boxes only (small, fully editable).
+        real text layer, with the page's pictures and drawings kept as one
+        picture behind them; for image-only / scanned pages, OCR them (if
+        enabled) or drop in the rendered page image so the slide is never
+        empty (also when OCR recognises nothing).
+      * ``text``  — editable text boxes only (small, fully editable; pictures
+        and drawings are left out).
       * ``image`` — render every page as an exact image (pixel-perfect look,
         not editable).
 
@@ -1961,11 +2424,64 @@ def pdf_to_pptx(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pat
             run.font.size = Pt(max(7.0, min(40.0, (y1 - y0) * 0.85 * fit["s"])))
         return len(lines)
 
+    def add_graphics_background(slide, page, i, tmp) -> bool:
+        """Put the page's pictures and drawings (charts, logos, photos, table
+        lines) on the slide as one picture *behind* the editable text boxes.
+
+        The picture is rendered from a throw-away copy of the page with all
+        text removed (a whole-page redaction that keeps images and line art),
+        so the text is never drawn twice."""
+        try:
+            photos = page.get_image_info()
+            if not photos and not page.get_drawings():
+                return False
+            # An OCR'd scan (text mostly invisible, render mode 3): its picture
+            # *is* the text, so a background would show every line twice.
+            trace = page.get_texttrace()
+            hidden = sum(len(s.get("chars", ())) for s in trace if s.get("type") == 3)
+            if hidden and hidden * 2 >= sum(len(s.get("chars", ())) for s in trace):
+                return False
+        except Exception:                   # noqa: BLE001
+            return False
+        one = fitz.open()
+        try:
+            one.insert_pdf(doc, from_page=i, to_page=i)
+            p = one[0]
+            rot = p.rotation
+            if rot:
+                p.set_rotation(0)           # redact in unrotated page space
+            p.add_redact_annot(p.rect, fill=False, cross_out=False)
+            p.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE,
+                               graphics=fitz.PDF_REDACT_LINE_ART_NONE)
+            if rot:
+                p.set_rotation(rot)
+            pix = p.get_pixmap(dpi=_fit_render_dpi(p, 150))
+            if pix.is_unicolor:             # e.g. only a white background box
+                return False
+            img_path = Path(tmp) / f"bg{i}.{'jpg' if photos else 'png'}"
+            if photos:
+                pix.save(str(img_path), jpg_quality=80)   # photos: JPEG keeps it small
+            else:
+                pix.save(str(img_path))                   # line art: PNG stays crisp
+        except Exception:                   # noqa: BLE001
+            return False                    # keep the text-only slide
+        finally:
+            one.close()
+        slide.shapes.add_picture(str(img_path), emu_x(0), emu_y(0),
+                                 width=emu_len(page.rect.width),
+                                 height=emu_len(page.rect.height))
+        return True
+
     try:
         if doc.page_count:
             r0 = doc[0].rect
-            prs.slide_width = Emu(int(r0.width * EMU_PER_PT))
-            prs.slide_height = Emu(int(r0.height * EMU_PER_PT))
+            sw_pt, sh_pt = _pptx_slide_size_pt(r0.width, r0.height)
+            if (round(sw_pt), round(sh_pt)) != (round(r0.width), round(r0.height)):
+                report(f"The page is {r0.width / 72:.1f}×{r0.height / 72:.1f} in; "
+                       "PowerPoint slides must be 1–56 in, so slides are "
+                       f"{sw_pt / 72:.1f}×{sh_pt / 72:.1f} in and the content is scaled to fit.")
+            prs.slide_width = Emu(int(sw_pt * EMU_PER_PT))
+            prs.slide_height = Emu(int(sh_pt * EMU_PER_PT))
         with tempfile.TemporaryDirectory() as tmp:
             for i, page in enumerate(doc):
                 _check_cancel(report)
@@ -1976,21 +2492,30 @@ def pdf_to_pptx(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pat
                 if mode == "image":
                     pass  # always render the page image (below)
                 elif has_text:
+                    # Graphics first so they sit underneath the text boxes.
+                    bg = mode != "text" and add_graphics_background(slide, page, i, tmp)
                     n = add_text_boxes(slide, page)
-                    report(f"Slide {i + 1}/{doc.page_count} — {n} editable text box(es)")
+                    report(f"Slide {i + 1}/{doc.page_count} — {n} editable text box(es)"
+                           + (" over the page's pictures and drawings" if bg else ""))
                     continue
                 elif ocr:
                     if ocr_engine is None:
                         ocr_engine = _make_ocr_engine(opt.get("ocr_lang", "latin"), report)
-                    n = add_ocr_boxes(slide, _ocr_page_lines(ocr_engine, page))
-                    report(f"Slide {i + 1}/{doc.page_count} — {n} OCR text box(es)")
-                    continue
+                    lines = _ocr_page_lines(ocr_engine, page)
+                    if lines:
+                        n = add_ocr_boxes(slide, lines)
+                        report(f"Slide {i + 1}/{doc.page_count} — {n} OCR text box(es)")
+                        continue
+                    if mode == "text":
+                        report(f"Slide {i + 1}/{doc.page_count} — OCR found no text")
+                        continue
+                    # Nothing recognised: keep the page as a picture (below).
                 elif mode == "text":
                     report(f"Slide {i + 1}/{doc.page_count} — no text layer "
                            "(turn on OCR for scanned pages)")
                     continue
                 # mode == image, or auto/text fallback to a page image
-                pix = page.get_pixmap(dpi=150)
+                pix = page.get_pixmap(dpi=_fit_render_dpi(page, 150))
                 img_path = Path(tmp) / f"p{i}.png"
                 pix.save(str(img_path))
                 slide.shapes.add_picture(str(img_path), emu_x(0), emu_y(0),
@@ -2094,10 +2619,61 @@ def _word_to_pdf_libreoffice(soffice: str, src: Path, out_dir: Path,
     _run_libreoffice(soffice, src, out_dir, final, report)
 
 
-def _word_to_pdf_msword(src: Path, final: Path, report: Report) -> bool:
-    """Use Microsoft Word via COM. Returns False if Word/docx2pdf isn't present."""
+# Office automation constants.
+_MSO_AUTOMATION_SECURITY_FORCE_DISABLE = 3   # no macros / VBA in opened files
+_WD_ALERTS_NONE = 0
+_WD_DO_NOT_SAVE_CHANGES = 0
+_WD_EXPORT_FORMAT_PDF = 17                   # also wdFormatPDF for SaveAs2
+
+
+def _word_com_export(win32, src: Path, final: Path) -> None:
+    """Export ``src`` to PDF with a PRIVATE, hidden Word instance (DispatchEx,
+    never the user's running Word) that has macros and auto-macros disabled and
+    opens the file read-only. Only that instance is closed afterwards."""
+    app = None
+    doc = None
     try:
-        from docx2pdf import convert
+        app = win32.DispatchEx("Word.Application")
+        app.Visible = False
+        app.DisplayAlerts = _WD_ALERTS_NONE
+        # Set BEFORE opening anything: no document macro may run.
+        app.AutomationSecurity = _MSO_AUTOMATION_SECURITY_FORCE_DISABLE
+        try:
+            app.WordBasic.DisableAutoMacros(1)     # AutoOpen & co.
+        except Exception:
+            log.debug("Word: DisableAutoMacros unavailable", exc_info=True)
+        doc = app.Documents.Open(str(src.resolve()), ConfirmConversions=False,
+                                 ReadOnly=True, AddToRecentFiles=False)
+        out = str(final.resolve())
+        try:
+            doc.ExportAsFixedFormat(out, _WD_EXPORT_FORMAT_PDF)
+        except Exception:
+            log.debug("Word: ExportAsFixedFormat failed; trying SaveAs2",
+                      exc_info=True)
+            doc.SaveAs2(out, FileFormat=_WD_EXPORT_FORMAT_PDF)
+    finally:
+        if doc is not None:
+            try:
+                doc.Close(_WD_DO_NOT_SAVE_CHANGES)
+            except Exception:
+                log.debug("Word: document did not close cleanly", exc_info=True)
+        if app is not None:          # our own instance only
+            try:
+                app.Quit(_WD_DO_NOT_SAVE_CHANGES)
+            except Exception:
+                log.debug("Word did not quit cleanly", exc_info=True)
+
+
+def _word_to_pdf_msword(src: Path, final: Path, report: Report) -> bool:
+    """Use Microsoft Word via COM (Windows). Returns False if pywin32 isn't
+    present. Runs in a private, macro-disabled Word instance (see
+    :func:`_word_com_export`); docx2pdf is no longer used because it attaches
+    to — and then quits — the user's own running Word."""
+    import sys
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        import win32com.client as win32
     except Exception:
         return False
     com_inited = False
@@ -2110,7 +2686,7 @@ def _word_to_pdf_msword(src: Path, final: Path, report: Report) -> bool:
     try:
         report("Microsoft Word converting to PDF…")
         with _office_lock:          # serialise COM Office automation
-            convert(str(src), str(final))
+            _word_com_export(win32, src, final)
     finally:
         if com_inited:
             try:
@@ -2122,14 +2698,127 @@ def _word_to_pdf_msword(src: Path, final: Path, report: Report) -> bool:
     return True
 
 
-def _word_to_pdf_python(src: Path, final: Path, report: Report) -> None:
+# Unicode TrueType fonts for the built-in Word→PDF renderer, per platform:
+# (regular, bold, italic, bold-italic) — the first set whose regular font exists
+# wins. reportlab's own Helvetica only covers Latin-1, so without these any
+# Greek / Cyrillic / CJK text came out as empty boxes.
+_BUILTIN_FONT_SETS = {
+    "base": [
+        ("{win}/arial.ttf", "{win}/arialbd.ttf", "{win}/ariali.ttf", "{win}/arialbi.ttf"),
+        ("{win}/segoeui.ttf", "{win}/segoeuib.ttf", "{win}/segoeuii.ttf", "{win}/segoeuiz.ttf"),
+        ("/System/Library/Fonts/Supplemental/Arial.ttf",
+         "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+         "/System/Library/Fonts/Supplemental/Arial Italic.ttf",
+         "/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf"),
+        ("/Library/Fonts/Arial.ttf", "/Library/Fonts/Arial Bold.ttf",
+         "/Library/Fonts/Arial Italic.ttf", "/Library/Fonts/Arial Bold Italic.ttf"),
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
+         "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf"),
+        ("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+         "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+         "/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf",
+         "/usr/share/fonts/truetype/liberation/LiberationSans-BoldItalic.ttf"),
+    ],
+    "cjk": [
+        ("{win}/msyh.ttc", "{win}/msyhbd.ttc", None, None),
+        ("{win}/simsun.ttc", None, None, None),
+        ("{win}/msgothic.ttc", None, None, None),
+        ("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", None, None, None),
+        ("/Library/Fonts/Arial Unicode.ttf", None, None, None),
+        ("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", None, None, None),
+        ("/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf", None, None, None),
+    ],
+    "hangul": [
+        ("{win}/malgun.ttf", "{win}/malgunbd.ttf", None, None),
+        ("/System/Library/Fonts/Supplemental/AppleGothic.ttf", None, None, None),
+        ("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", None, None, None),
+        ("/usr/share/fonts/truetype/nanum/NanumGothic.ttf", None, None, None),
+    ],
+}
+_builtin_fonts: list | None = None     # [(family_name, set_of_codepoints)], base first
+_builtin_fonts_lock = threading.Lock()
+
+
+def _builtin_pdf_fonts() -> list:
+    """Register the OS's Unicode fonts with reportlab (once) and return
+    ``[(family, codepoints)]`` in fallback order (base Latin/Greek/Cyrillic
+    font first, then CJK, then Hangul). Empty if none are available — the
+    renderer then keeps using Helvetica, as before."""
+    global _builtin_fonts
+    with _builtin_fonts_lock:
+        if _builtin_fonts is not None:
+            return _builtin_fonts
+        import os
+
+        from reportlab.lib.fonts import addMapping
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.ttfonts import TTFont
+
+        win = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
+        found: list = []
+
+        def load(name: str, path: str | None):
+            if not path:
+                return None
+            path = path.format(win=win)
+            if not os.path.isfile(path):
+                return None
+            try:
+                font = TTFont(name, path, subfontIndex=0) if path.lower().endswith(".ttc") \
+                    else TTFont(name, path)
+                pdfmetrics.registerFont(font)
+                return font
+            except Exception:                   # noqa: BLE001 (e.g. CFF outlines)
+                log.debug("font %s not usable", path, exc_info=True)
+                return None
+
+        for key, sets in _BUILTIN_FONT_SETS.items():
+            fam = f"Mico{key.title()}"
+            for paths in sets:
+                regular = load(fam, paths[0])
+                if regular is None:
+                    continue
+                names = [fam]
+                for suffix, path in zip(("-Bold", "-Italic", "-BoldItalic"), paths[1:]):
+                    names.append(fam + suffix if load(fam + suffix, path) else None)
+                bold = names[1] or fam
+                italic = names[2] or fam
+                bold_italic = names[3] or (names[1] and bold) or italic
+                for b, i, n in ((0, 0, fam), (1, 0, bold), (0, 1, italic), (1, 1, bold_italic)):
+                    addMapping(fam, b, i, n)
+                found.append((fam, set(regular.face.charToGlyph)))
+                break
+        _builtin_fonts = found
+        return found
+
+
+def _rtl_or_complex(ch: str) -> str:
+    """'rtl' for Hebrew/Arabic, 'complex' for scripts that need shaping
+    (Indic, Thai, Khmer, Myanmar…), '' otherwise."""
+    o = ord(ch)
+    if 0x0590 <= o <= 0x08FF or 0xFB1D <= o <= 0xFDFF or 0xFE70 <= o <= 0xFEFF:
+        return "rtl"
+    if 0x0900 <= o <= 0x0DFF or 0x0E00 <= o <= 0x0EFF or 0x1000 <= o <= 0x109F \
+            or 0x1780 <= o <= 0x17FF:
+        return "complex"
+    return ""
+
+
+def _word_to_pdf_python(src: Path, final: Path, report: Report,
+                        unicode_fonts: bool = True) -> None:
     """Pure-Python fallback: render the document's text with python-docx +
-    reportlab. Preserves paragraphs, headings, bold/italic and simple tables —
-    not exact layout, but always works with no external program."""
+    reportlab. Preserves paragraphs, headings, bold/italic, hyperlink text and
+    simple tables — not exact layout, but always works with no external
+    program. Uses the OS's Unicode fonts (Arial / YaHei / Malgun …) so Greek,
+    Cyrillic and CJK text render; right-to-left and other scripts that need
+    shaping can't be shaped here, which is reported."""
     import html
 
     import docx  # python-docx
     from docx.table import Table as _Tbl
+    from docx.text.hyperlink import Hyperlink as _Link
     from docx.text.paragraph import Paragraph as _Par
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import LETTER
@@ -2143,31 +2832,94 @@ def _word_to_pdf_python(src: Path, final: Path, report: Report) -> None:
         TableStyle,
     )
 
-    report("Converting with the built-in engine…")
+    report("Converting with the basic built-in renderer (text, headings and simple "
+           "tables only — install LibreOffice for faithful layout)…")
     document = docx.Document(str(src))
+    try:
+        fonts = _builtin_pdf_fonts() if unicode_fonts else []
+    except Exception:                       # noqa: BLE001
+        log.debug("Unicode fonts unavailable for the built-in renderer", exc_info=True)
+        fonts = []
+    base_font = fonts[0][0] if fonts and fonts[0][0] == "MicoBase" else None
+    seen = {"rtl": False, "complex": False, "missing": 0}
     styles = getSampleStyleSheet()
     body_style = ParagraphStyle("body", parent=styles["Normal"], fontSize=11, leading=15)
+    if base_font:
+        body_style.fontName = base_font
 
     def heading_style(level: int) -> ParagraphStyle:
         size = max(12, 22 - 2 * level)
-        return ParagraphStyle(f"h{level}", parent=styles["Normal"], fontSize=size,
-                              leading=size + 4, spaceBefore=8, spaceAfter=4,
-                              textColor=colors.HexColor("#1A1A1A"))
+        st = ParagraphStyle(f"h{level}", parent=styles["Normal"], fontSize=size,
+                            leading=size + 4, spaceBefore=8, spaceAfter=4,
+                            textColor=colors.HexColor("#1A1A1A"))
+        if base_font:
+            st.fontName = base_font
+        return st
+
+    def font_for(ch: str) -> str | None:
+        """Family that has a glyph for *ch* (None = the paragraph's own font)."""
+        kind = _rtl_or_complex(ch)
+        if kind:
+            seen[kind] = True
+        o = ord(ch)
+        if ch.isspace() or (not base_font and o < 256):
+            return None
+        for fam, cps in fonts:
+            if o in cps:
+                return None if fam == base_font else fam
+        seen["missing"] += 1
+        return None
+
+    def fontize(text: str) -> str:
+        """Escape *text* and wrap stretches that the base font can't draw in a
+        <font> tag naming a font that can (e.g. Chinese → Microsoft YaHei)."""
+        out, cur, buf = [], None, []
+        for ch in text:
+            f = font_for(ch)
+            if f != cur and buf:
+                seg = html.escape("".join(buf))
+                out.append(f'<font face="{cur}">{seg}</font>' if cur else seg)
+                buf = []
+            cur = f
+            buf.append(ch)
+        if buf:
+            seg = html.escape("".join(buf))
+            out.append(f'<font face="{cur}">{seg}</font>' if cur else seg)
+        return "".join(out)
+
+    def run_text(r) -> str:
+        t = fontize(r.text or "")
+        if not t:
+            return ""
+        if r.bold:
+            t = f"<b>{t}</b>"
+        if r.italic:
+            t = f"<i>{t}</i>"
+        if r.underline:
+            t = f"<u>{t}</u>"
+        return t
 
     def run_markup(par: _Par) -> str:
+        # iter_inner_content() also yields hyperlinks, whose runs para.runs skips
+        # (their text used to vanish from the PDF).
         parts = []
-        for r in par.runs:
-            t = html.escape(r.text or "")
-            if not t:
-                continue
-            if r.bold:
-                t = f"<b>{t}</b>"
-            if r.italic:
-                t = f"<i>{t}</i>"
-            if r.underline:
-                t = f"<u>{t}</u>"
-            parts.append(t)
-        return "".join(parts) or html.escape(par.text or "")
+        for item in par.iter_inner_content():
+            if isinstance(item, _Link):
+                t = "".join(run_text(r) for r in item.runs)
+                url = _hyperlink_url(item)
+                if t and url:
+                    t = (f'<a href="{html.escape(url, quote=True)}" color="#1155CC">'
+                         f"{t}</a>")
+                parts.append(t)
+            else:
+                parts.append(run_text(item))
+        return "".join(parts) or fontize(par.text or "")
+
+    def para_flowable(markup: str, plain: str, style) -> Paragraph:
+        try:
+            return Paragraph(markup, style)
+        except Exception:                   # noqa: BLE001 — odd markup: plain text
+            return Paragraph(fontize(plain), style)
 
     flow: list = []
     # Walk the body in document order so paragraphs and tables stay interleaved.
@@ -2185,12 +2937,13 @@ def _word_to_pdf_python(src: Path, final: Path, report: Report) -> None:
                     level = int(name.split()[-1])
                 except (ValueError, IndexError):
                     level = 1
-                flow.append(Paragraph(text, heading_style(level)))
+                flow.append(para_flowable(text, par.text, heading_style(level)))
             else:
-                flow.append(Paragraph(text, body_style))
+                flow.append(para_flowable(text, par.text, body_style))
         elif child.tag.endswith("}tbl"):
             tbl = _Tbl(child, document)
-            data = [[Paragraph(html.escape(c.text or ""), body_style) for c in row.cells]
+            data = [[para_flowable("<br/>".join(run_markup(p) for p in c.paragraphs),
+                                   c.text or "", body_style) for c in row.cells]
                     for row in tbl.rows]
             if data:
                 t = Table(data, hAlign="LEFT")
@@ -2211,9 +2964,27 @@ def _word_to_pdf_python(src: Path, final: Path, report: Report) -> None:
     doc = SimpleDocTemplate(str(final), pagesize=LETTER,
                             leftMargin=0.9 * inch, rightMargin=0.9 * inch,
                             topMargin=0.9 * inch, bottomMargin=0.9 * inch)
-    doc.build(flow)
+    try:
+        doc.build(flow)
+    except Exception:                       # noqa: BLE001
+        if not fonts:
+            raise
+        # A system font that reportlab can't embed must not fail a conversion
+        # that worked before: redo it with the standard fonts.
+        log.warning("built-in renderer: retrying without Unicode fonts", exc_info=True)
+        _word_to_pdf_python(src, final, report, unicode_fonts=False)
+        return
     if not is_nonempty(final):
         raise RuntimeError("no output produced")
+    if seen["rtl"]:
+        report("Warning: right-to-left text (Arabic/Hebrew) may not be shaped correctly "
+               "in the basic renderer — install LibreOffice for faithful output.")
+    if seen["complex"]:
+        report("Warning: this script needs letter shaping, which the basic renderer "
+               "can't do — install LibreOffice for faithful output.")
+    if seen["missing"]:
+        report(f"Warning: {seen['missing']} character(s) have no installed font and may "
+               "show as boxes — install LibreOffice for faithful output.")
 
 
 # =========================================================================
@@ -2234,7 +3005,12 @@ def pdf_to_image(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pa
     try:
         for i, page in enumerate(doc):
             _check_cancel(report)
-            pix = page.get_pixmap(dpi=dpi)
+            use = _fit_render_dpi(page, dpi)
+            if use < dpi:
+                report(f"Page {i + 1} is very large — rendered at {use} dpi instead "
+                       f"of {dpi} to keep the image under "
+                       f"{MAX_OUTPUT_PIXELS // 1_000_000} megapixels.")
+            pix = page.get_pixmap(dpi=use)
             p = unique_path(dest / f"{src.stem}_page{i + 1}{ext}", overwrite)
             if ext == ".png":
                 pix.save(str(p))  # native, keeps any alpha
@@ -2293,6 +3069,12 @@ def svg_to_image(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pa
         native_w = page.rect.width or 1.0
         scale = (width / native_w) if width else 1.0
         scale = max(0.01, scale)
+        fit = _fit_render_scale(native_w, page.rect.height or 1.0, scale)
+        if fit < scale:                   # a tall / huge SVG: keep it under the cap
+            report(f"The SVG is very large at that width — rendering at "
+                   f"{int(native_w * fit)}px wide instead, to keep the image under "
+                   f"{MAX_OUTPUT_PIXELS // 1_000_000} megapixels.")
+            scale = fit
         report(f"Rendering SVG at {int(native_w * scale)}px wide…")
         pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=True)
         mode = "RGBA" if pix.alpha else "RGB"
@@ -2463,11 +3245,89 @@ def _image_dpi(im) -> float | None:
     return None
 
 
+# --- multi-page images (TIFF pages, animated WebP / PNG frames) --------------
+_MULTI_PAGE_FMTS = {"tif", "tiff", "webp"}    # output formats that hold several
+
+
+def _page_count(im) -> int:
+    """How many pages / frames *im* really has. A camera JPEG opened as MPO
+    carries a preview or depth map as a 2nd frame — that's not a page."""
+    if (getattr(im, "format", None) or "").upper() == "MPO":
+        return 1
+    try:
+        return max(1, int(getattr(im, "n_frames", 1) or 1))
+    except Exception:
+        return 1
+
+
+def _read_frames(im, all_frames: bool = True):
+    """The pages / frames of *im*, each upright (EXIF orientation applied),
+    plus the animation timing ({"duration": [...], "loop": n}) to carry over
+    to an animated WebP. With ``all_frames`` False (or a one-page image) only
+    the first one is returned, exactly as before multi-page support."""
+    n = _page_count(im) if all_frames else 1
+    if n <= 1:
+        return [_upright(im)], {}
+    frames, durations = [], []
+    for i in range(n):
+        im.seek(i)
+        f = _upright(im)
+        frames.append(f if f is not im else im.copy())
+        durations.append(im.info.get("duration"))
+    im.seek(0)
+    timing: dict = {}
+    if any(durations):
+        timing["duration"] = [int(d or 0) for d in durations]
+    if "loop" in im.info:
+        timing["loop"] = im.info["loop"]
+    return frames, timing
+
+
+def _report_pages_dropped(report: Report, src: Path, n: int, fmt: str) -> None:
+    """Say plainly that a multi-page source lost pages in a one-page format."""
+    if n > 1:
+        report(f"Note: '{src.name}' has {n} pages — only page 1 of {n} was kept "
+               f"({fmt.upper().lstrip('.')} holds a single image). Choose TIFF or "
+               "WebP, or use Image → PDF, to keep all pages.")
+
+
+# --- a ceiling on the images the app itself creates -------------------------
+# Pillow's decompression-bomb guard covers images we *read*; this covers the
+# ones we *make* (resize up to 1000 %, rendering a huge PDF page or SVG).
+MAX_OUTPUT_PIXELS = 500_000_000          # ≈ 2 GiB held as RGBA
+
+
+def _check_output_pixels(w: int, h: int, what: str = "image") -> None:
+    """Refuse — before anything is allocated — a user-chosen size that would
+    make an image of more than MAX_OUTPUT_PIXELS."""
+    if int(w) * int(h) > MAX_OUTPUT_PIXELS:
+        gb = int(w) * int(h) * 4 / 1024 ** 3
+        raise ProcessError(f"The {what} would be {int(w)}×{int(h)} pixels (≈{gb:.1f} GB "
+                           "in memory) — too large. Choose a smaller size.")
+
+
+def _fit_render_scale(width_pt: float, height_pt: float, scale: float) -> float:
+    """*scale* (pixels per point), lowered if needed so that rendering a
+    width_pt × height_pt page stays within MAX_OUTPUT_PIXELS."""
+    px = max(1.0, width_pt * scale) * max(1.0, height_pt * scale)
+    if px <= MAX_OUTPUT_PIXELS:
+        return scale
+    return scale * (MAX_OUTPUT_PIXELS / px) ** 0.5 * 0.999
+
+
+def _fit_render_dpi(page, dpi: int) -> int:
+    """*dpi*, lowered for a very large PDF page so its image fits the cap."""
+    r = page.rect
+    fit = _fit_render_scale(abs(r.width), abs(r.height), dpi / 72.0) * 72.0
+    return dpi if fit >= dpi else max(1, int(fit))
+
+
 _A4_LONG_IN = 11.69      # never make an image page longer than A4's long side
 
 
-def _add_image_page(doc, path: Path) -> None:
-    """Append one image to a PyMuPDF document as its own page.
+def _add_image_page(doc, path: Path) -> int:
+    """Append an image to a PyMuPDF document: one page, or one page per page /
+    frame of a multi-page TIFF or animated WebP. Returns the pages added.
 
     One image is decoded at a time (memory stays bounded for big batches), the
     page is sized from the image's real DPI (capped so a 4000 px photo becomes an
@@ -2477,26 +3337,39 @@ def _add_image_page(doc, path: Path) -> None:
     import io
 
     from PIL import Image
+
+    def _insert(data: bytes, w: int, h: int, dpi) -> None:
+        real = dpi if (dpi and 100 <= dpi <= 1200) else 150.0
+        eff = max(real, max(w, h) / _A4_LONG_IN)
+        page = doc.new_page(width=w * 72.0 / eff, height=h * 72.0 / eff)
+        page.insert_image(page.rect, stream=data)
+
+    def _encoded(raw, fmt: str):
+        im = _flatten_rgb(_upright(raw))
+        buf = io.BytesIO()
+        if fmt in ("JPEG", "MPO", "HEIF", "WEBP"):
+            im.save(buf, "JPEG", quality=92, optimize=True)
+        else:
+            im.save(buf, "PNG", optimize=True)
+        return buf.getvalue(), im.width, im.height
+
     with Image.open(path) as raw:
         dpi = _image_dpi(raw)
         fmt = (raw.format or "").upper()
+        n = _page_count(raw)
+        if n > 1:
+            for i in range(n):
+                raw.seek(i)
+                _insert(*_encoded(raw, fmt), _image_dpi(raw) or dpi)
+            return n
         w, h = raw.size
         if fmt == "JPEG" and _exif_orientation(raw) in (None, 1) \
                 and raw.mode in ("RGB", "L"):
             data = path.read_bytes()
         else:
-            im = _flatten_rgb(_upright(raw))
-            w, h = im.size
-            buf = io.BytesIO()
-            if fmt in ("JPEG", "MPO", "HEIF", "WEBP"):
-                im.save(buf, "JPEG", quality=92, optimize=True)
-            else:
-                im.save(buf, "PNG", optimize=True)
-            data = buf.getvalue()
-    real = dpi if (dpi and 100 <= dpi <= 1200) else 150.0
-    eff = max(real, max(w, h) / _A4_LONG_IN)
-    page = doc.new_page(width=w * 72.0 / eff, height=h * 72.0 / eff)
-    page.insert_image(page.rect, stream=data)
+            data, w, h = _encoded(raw, fmt)
+    _insert(data, w, h, dpi)
+    return 1
 
 
 def image_to_pdf(srcs: list[Path], out_dir: Path, opt: dict, report: Report) -> list[Path]:
@@ -2557,11 +3430,38 @@ def image_to_pdf(srcs: list[Path], out_dir: Path, opt: dict, report: Report) -> 
 _IMG_QUALITY = {"low": 85, "medium": 65, "high": 45}
 
 
+def _visible_rgba(im):
+    """*im* as RGBA, with every fully transparent pixel set to (0, 0, 0, 0):
+    the colour hidden under alpha 0 can't be seen, and lossless WebP is free
+    to change it."""
+    from PIL import Image
+    im = im.convert("RGBA")
+    alpha = im.getchannel("A")
+    if alpha.getextrema()[0] == 0:
+        clear = Image.new("RGBA", im.size, (0, 0, 0, 0))
+        im = Image.composite(im, clear, alpha.point(lambda a: 255 if a else 0))
+    return im
+
+
+def _same_pixels(fa, fb) -> bool:
+    """Every channel of every pixel matches — colour AND alpha (Pillow 12's
+    ``getbbox()`` on a difference image looks at alpha only for RGBA/LA)."""
+    alpha_or_palette = {"RGBA", "LA", "PA", "P", "RGBa", "La"}
+    if fa.mode == fb.mode and fa.mode not in alpha_or_palette:
+        return fa.tobytes() == fb.tobytes()          # 16-bit, I, F, RGB, L, CMYK…
+    single = {"1", "L", "I", "F", "I;16", "I;16L", "I;16B", "I;16N"}
+    if fa.mode in single and fb.mode in single:      # e.g. I;16 vs I
+        mode = "F" if "F" in (fa.mode, fb.mode) else "I"
+        return fa.convert(mode).tobytes() == fb.convert(mode).tobytes()
+    return _visible_rgba(fa).tobytes() == _visible_rgba(fb).tobytes()
+
+
 def verify_image_identical(src_path, out_path) -> bool:
     """True if two images have the same frame count, dimensions, pixels (every
-    frame, not just the first) and resolution — used to confirm a lossless
+    frame, not just the first; every channel, alpha and palette colours
+    included), resolution and EXIF orientation — used to confirm a lossless
     image operation changed nothing."""
-    from PIL import Image, ImageChops
+    from PIL import Image
     try:
         a = Image.open(str(src_path))
         b = Image.open(str(out_path))
@@ -2575,22 +3475,45 @@ def verify_image_identical(src_path, out_path) -> bool:
         da, db = _image_dpi(a), _image_dpi(b)
         if da and (not db or round(da) != round(db)):
             return False                    # resolution was lost
+        if (_exif_orientation(a) or 1) != (_exif_orientation(b) or 1):
+            return False                    # it would display rotated / flipped
         for i in range(na):
             a.seek(i)
             b.seek(i)
             fa, fb = a.copy(), b.copy()
             if fa.size != fb.size:
                 return False
-            if fa.mode != fb.mode:
-                fa, fb = fa.convert("RGBA"), fb.convert("RGBA")
-            if ImageChops.difference(fa, fb).getbbox() is not None:
+            if not _same_pixels(fa, fb):
                 return False
+            if na > 1 and (a.info.get("duration") or 0) != (b.info.get("duration") or 0):
+                return False                # animation timing changed
+        if na > 1 and (a.info.get("loop") or 0) != (b.info.get("loop") or 0):
+            return False                    # plays a different number of times
         return True
     except Exception:
         return False
     finally:
         a.close()
         b.close()
+
+
+def _animation_timing(im, frames: int) -> dict:
+    """Every frame's own duration and the loop count of an animated image —
+    without them Pillow writes all frames with the first frame's duration
+    (100, 700, 1500 ms became 100, 100, 100)."""
+    if frames <= 1:
+        return {}
+    durations = []
+    try:
+        for i in range(frames):
+            im.seek(i)
+            im.load()                       # WebP fills in a frame's duration on load
+            durations.append(int(im.info.get("duration") or 0))
+        loop = int(im.info.get("loop") or 0)
+    finally:
+        im.seek(0)
+        im.load()
+    return {"duration": durations, "loop": loop}
 
 
 def _image_compress_lossless(src: Path, im, out_dir: Path, opt: dict,
@@ -2618,7 +3541,7 @@ def _image_compress_lossless(src: Path, im, out_dir: Path, opt: dict,
             saved = True
         elif ext == ".webp":
             im.save(out, format="WEBP", lossless=True, method=6,
-                    save_all=frames > 1,
+                    save_all=frames > 1, **_animation_timing(im, frames),
                     **{k: v for k, v in meta.items() if k != "dpi"})
             saved = True
         elif ext in (".tif", ".tiff"):
@@ -2672,37 +3595,48 @@ def image_compress(src: Path, out_dir: Path, opt: dict, report: Report) -> list[
     if level == "lossless":
         return _image_compress_lossless(src, im, out_dir, opt, before, report)
 
-    # Lossy from here on: bake the EXIF orientation into the pixels so phone
-    # photos come out the right way up (the tag itself isn't carried over).
-    icc = im.info.get("icc_profile")
-    im = _upright(im)
-
-    # Optional downscale
-    if max_dim and max(im.size) > max_dim:
-        ratio = max_dim / max(im.size)
-        im = im.resize((int(im.width * ratio), int(im.height * ratio)), Image.LANCZOS)
-        report(f"Resized to {im.width}x{im.height}")
-
     if out_format == "keep":
         ext = src.suffix.lower()
         if ext in (".tif", ".tiff", ".bmp", ".heic", ".heif"):
             ext = ".jpg"  # no usable lossy 'quality' in these formats; convert
     else:
         ext = {"jpg": ".jpg", "png": ".png", "webp": ".webp"}.get(out_format, ".jpg")
+    if level == "target" and ext not in (".jpg", ".jpeg", ".webp"):
+        ext = ".jpg"  # need a lossy format to hit an arbitrary size
+
+    # Lossy from here on: bake the EXIF orientation into the pixels so phone
+    # photos come out the right way up (the tag itself isn't carried over).
+    # Every page / frame is kept when the output can hold them (WebP); for a
+    # one-image format the log says which page was kept.
+    icc = im.info.get("icc_profile")
+    pages = _page_count(im)
+    frames, timing = _read_frames(im, ext == ".webp")
+    im = frames[0]
+
+    # Optional downscale
+    if max_dim and max(im.size) > max_dim:
+        frames = [f.resize((max(1, int(f.width * r)), max(1, int(f.height * r))),
+                           Image.LANCZOS)
+                  for f in frames for r in (max_dim / max(f.size),)]
+        im = frames[0]
+        report(f"Resized to {im.width}x{im.height}")
 
     # --- compress-to-target-size ---------------------------------------
     if level == "target":
-        if ext not in (".jpg", ".jpeg", ".webp"):
-            ext = ".jpg"  # need a lossy format to hit an arbitrary size
         target_bytes = max(1, int(opt.get("target_kb", 250))) * 1024
         out = build_output_path(src, out_dir, ext, name_suffix="_compressed",
                                 overwrite=overwrite,
                                 numbered=opt.get("same_as_source", False))
-        after = _image_compress_to_target(im, out, ext, target_bytes, report)
+        after, (aw, ah) = _image_compress_to_target(
+            frames if len(frames) > 1 else im, out, ext, target_bytes, report, timing)
+        if (aw, ah) != im.size and after <= target_bytes:
+            report(f"Scaled to {aw}×{ah} to reach the target size")
         report(f"{human_size(before)} → {human_size(after)} ({size_change(before, after)})")
         if after > target_bytes:
-            report("Note: couldn't reach the target even at lowest quality / "
-                   "smallest size; produced the smallest possible.")
+            report(f"Note: couldn't reach {human_size(target_bytes)} — the smallest "
+                   f"achieved is {human_size(after)} at {aw}×{ah} (lowest quality).")
+        if len(frames) < pages:
+            _report_pages_dropped(report, src, pages, ext)
         return [out]
 
     out = build_output_path(src, out_dir, ext, name_suffix="_compressed", overwrite=overwrite,
@@ -2719,22 +3653,32 @@ def image_compress(src: Path, out_dir: Path, opt: dict, report: Report) -> list[
         if im.mode not in ("RGBA", "RGB", "P", "L"):
             im = im.convert("RGBA")
         save_kwargs = {"optimize": True}
+    if len(frames) > 1:                       # animated / multi-page WebP
+        save_kwargs.update(save_all=True, append_images=frames[1:],
+                           **_webp_timing(timing))
     im.save(out, **save_kwargs)
 
     after = out.stat().st_size
     report(f"{human_size(before)} → {human_size(after)} ({size_change(before, after)})")
+    if len(frames) < pages:
+        _report_pages_dropped(report, src, pages, ext)
     return [out]
 
 
-def _encode_image(im, ext: str, quality: int) -> bytes:
-    """Encode *im* to *ext* at *quality* in memory and return the bytes."""
+def _encode_image(im, ext: str, quality: int, timing: dict | None = None) -> bytes:
+    """Encode *im* to *ext* at *quality* in memory and return the bytes. *im*
+    may be a list of frames, saved as one animated / multi-page WebP."""
     import io
 
+    frames = im if isinstance(im, list) else [im]
     buf = io.BytesIO()
-    work = im
+    work = frames[0]
     if ext in (".jpg", ".jpeg"):
         work = _flatten_rgb(work)       # transparency → white, not black
         work.save(buf, "JPEG", quality=quality, optimize=True, progressive=True)
+    elif ext == ".webp" and len(frames) > 1:
+        work.save(buf, "WEBP", quality=quality, method=6, save_all=True,
+                  append_images=frames[1:], **_webp_timing(timing))
     elif ext == ".webp":
         work.save(buf, "WEBP", quality=quality, method=6)
     else:  # pragma: no cover - target only uses lossy formats
@@ -2742,44 +3686,65 @@ def _encode_image(im, ext: str, quality: int) -> bytes:
     return buf.getvalue()
 
 
+_TARGET_MIN_SIDE = 24     # target size: never shrink the short side below this
+
+
 def _image_compress_to_target(im, out: Path, ext: str, target_bytes: int,
-                              report: Report) -> int:
-    """Save *im* as the largest-quality encoding that stays <= target_bytes,
-    downscaling progressively if even the lowest quality is too big. Returns the
-    achieved byte size."""
+                              report: Report, timing: dict | None = None):
+    """Save *im* (an image, or a list of WebP frames) as the highest-quality
+    encoding that stays <= target_bytes, downscaling in 20 % steps — down to a
+    24 px short side — when even the lowest quality is too big.
+
+    If the target can't be reached at all, the smallest encoding produced
+    along the way is written (never the full-size original). Returns
+    ``(bytes written, (width, height))``."""
     from PIL import Image
 
+    frames = im if isinstance(im, list) else [im]
+    w0, h0 = frames[0].size
     report(f"Targeting <= {human_size(target_bytes)} (auto-selecting quality)…")
-    best: bytes | None = None
+    steps, s = 1, 0.8                         # attempts: 1.0, 0.8, 0.64 … to the floor
+    while min(int(w0 * s), int(h0 * s)) >= _TARGET_MIN_SIDE:
+        steps, s = steps + 1, s * 0.8
+    best: tuple[bytes, tuple[int, int]] | None = None
+    smallest: tuple[bytes, tuple[int, int]] | None = None
     scale = 1.0
-    for attempt in range(7):
+    for attempt in range(steps):
         _check_cancel(report)
-        _progress(report, attempt, 7)
-        work = im if scale == 1.0 else im.resize(
-            (max(1, int(im.width * scale)), max(1, int(im.height * scale))),
-            Image.LANCZOS)
+        _progress(report, attempt, steps)
+        work = frames if scale == 1.0 else [f.resize(
+            (max(1, int(f.width * scale)), max(1, int(f.height * scale))),
+            Image.LANCZOS) for f in frames]
+        size = work[0].size
+        tried: dict[int, bytes] = {}
+
+        def _enc(q: int) -> bytes:
+            if q not in tried:
+                tried[q] = _encode_image(work if len(work) > 1 else work[0], ext, q,
+                                         timing)
+            return tried[q]
+        lowest = _enc(5)
+        if smallest is None or len(lowest) < len(smallest[0]):
+            smallest = (lowest, size)
+        if len(lowest) > target_bytes:
+            scale *= 0.8                      # too big even at q=5 -> shrink
+            continue
         lo, hi, found = 5, 95, None
         while lo <= hi:                       # binary search quality
             q = (lo + hi) // 2
             _check_cancel(report)
-            data = _encode_image(work, ext, q)
+            data = _enc(q)
             if len(data) <= target_bytes:
                 found = data
                 lo = q + 1
             else:
                 hi = q - 1
-        if found is not None:
-            best = found
-            break
-        scale *= 0.8                          # too big even at q=5 -> shrink
-        if min(int(im.width * scale), int(im.height * scale)) < 24:
-            best = _encode_image(work, ext, 5)
-            break
-    if best is None:
-        best = _encode_image(im, ext, 5)
-    out.write_bytes(best)
-    _progress(report, 7, 7)
-    return len(best)
+        best = (found if found is not None else lowest, size)
+        break
+    data, size = best if best is not None else smallest
+    out.write_bytes(data)
+    _progress(report, steps, steps)
+    return len(data), size
 
 
 # =========================================================================
@@ -2884,8 +3849,12 @@ def pdf_page_numbers(src: Path, out_dir: Path, opt: dict, report: Report) -> lis
             else:
                 x = (rect.width - tlen) / 2.0
             y = margin + size if valign == "top" else rect.height - margin
-            page.insert_text(fitz.Point(x, y), label, fontsize=size,
-                             fontname="helv", color=(0, 0, 0))
+            # (x, y) is in the page's *visual* space (what a reader sees); on a
+            # page with /Rotate, map it to the unrotated space PyMuPDF draws in
+            # and turn the text with the page so it reads upright.
+            page.insert_text(fitz.Point(x, y) * page.derotation_matrix, label,
+                             fontsize=size, fontname="helv", color=(0, 0, 0),
+                             rotate=page.rotation)
             _progress(report, i + 1, total)
         out = build_output_path(src, out_dir, ".pdf", name_suffix="_numbered",
                                 overwrite=opt.get("overwrite", False),
@@ -2963,7 +3932,14 @@ def pdf_sign(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Path]:
 def _pdf_date(dt) -> str:
     """Format a datetime as a PDF date string: ``D:YYYYMMDDHHmmSS+HH'mm'``."""
     import time
-    off = -time.timezone           # seconds east of UTC (ignoring DST is fine here)
+    # The offset in force *on that date* (summer time included). A naive
+    # datetime is local time; Windows can't convert dates before 1970
+    # (OSError), so those fall back to the standard offset.
+    try:
+        delta = dt.utcoffset() if dt.tzinfo is not None else dt.astimezone().utcoffset()
+        off = int(delta.total_seconds())
+    except (OSError, OverflowError, ValueError, AttributeError):
+        off = -time.timezone       # seconds east of UTC
     sign = "+" if off >= 0 else "-"
     hh, mm = divmod(abs(off) // 60, 60)
     return dt.strftime("D:%Y%m%d%H%M%S") + f"{sign}{hh:02d}'{mm:02d}'"
@@ -3111,15 +4087,10 @@ def _scrub_document(writer, keep_info: set, report: Report) -> list[str]:
                     authors += k == "/T"
             if ann.get("/Subtype") == "/FileAttachment" and "/FS" in ann:
                 del ann[NameObject("/FS")]
-        res = page.get("/Resources")
-        xo = res.get_object().get("/XObject") if res is not None else None
-        for ref in (xo.get_object().values() if xo is not None else []):
-            try:
-                o = ref.get_object()
-                if "/Metadata" in o:
-                    del o[NameObject("/Metadata")]
-            except Exception:
-                pass
+    # XMP, private app data and associated files can also sit on images, nested
+    # forms, fonts, annotations and their appearance streams — strip them from
+    # every object in the file (the root's own XMP is the caller's choice).
+    _strip_private_keys(writer)
     if authors:
         removed.append(f"{authors} comment author name(s)")
     # A fresh file identifier (the old one can link copies of a document).
@@ -3129,6 +4100,78 @@ def _scrub_document(writer, keep_info: set, report: Report) -> list[str]:
     except Exception:
         pass
     return removed
+
+
+def _strip_private_keys(writer) -> None:
+    """Delete /Metadata, /PieceInfo and /AF from every dictionary in the file
+    except the catalog (the root XMP is removed — or kept — by the caller)."""
+    from pypdf.generic import ArrayObject, DictionaryObject, NameObject
+    keys = (NameObject("/Metadata"), NameObject("/PieceInfo"), NameObject("/AF"))
+    root = writer._root_object
+
+    def walk(obj, depth=0):
+        if depth > 64:
+            return
+        if isinstance(obj, DictionaryObject):
+            if obj is not root:
+                for k in keys:
+                    if k in obj:
+                        del obj[k]
+            children = obj.values()
+        elif isinstance(obj, ArrayObject):
+            children = obj
+        else:
+            return
+        for v in children:           # direct (inline) children only
+            if isinstance(v, (DictionaryObject, ArrayObject)):
+                walk(v, depth + 1)
+
+    for obj in list(writer._objects):
+        try:
+            walk(obj)
+        except Exception:
+            log.debug("could not scrub a PDF object", exc_info=True)
+
+
+def _drop_unreferenced(writer) -> int:
+    """Remove every object no longer reachable from the trailer, so data the
+    scrub unlinked (embedded files, XMP, …) isn't still sitting in the output
+    bytes. Returns how many objects were dropped."""
+    from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject
+    objs = writer._objects
+    keep = [False] * len(objs)
+    stack = [writer._root_object, writer._info, writer._ID,
+             getattr(writer, "_encrypt_entry", None)]
+    while stack:
+        o = stack.pop()
+        if o is None:
+            continue
+        if isinstance(o, IndirectObject):
+            if o.pdf is not writer:
+                continue
+            i = o.idnum - 1
+            if not 0 <= i < len(objs) or keep[i]:
+                continue
+            keep[i] = True
+            o = objs[i]
+        else:
+            ref = getattr(o, "indirect_reference", None)
+            if (isinstance(ref, IndirectObject) and ref.pdf is writer
+                    and 0 <= ref.idnum - 1 < len(objs)
+                    and objs[ref.idnum - 1] is o):
+                if keep[ref.idnum - 1]:
+                    continue
+                keep[ref.idnum - 1] = True
+        if isinstance(o, DictionaryObject):
+            stack.extend(o.values())
+        elif isinstance(o, ArrayObject):
+            stack.extend(o)
+    dropped = 0
+    for i, o in enumerate(objs):
+        if o is not None and not keep[i]:
+            objs[i] = None
+            dropped += 1
+    return dropped
 
 
 def pdf_metadata(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Path]:
@@ -3183,6 +4226,17 @@ def pdf_metadata(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pa
             msg = "Scrubbed identifying metadata (kept Title/Subject/Keywords)"
         if extra:
             msg += "; also removed " + ", ".join(extra)
+        # Unlinked data must not stay behind as orphaned objects in the file.
+        try:
+            _drop_unreferenced(writer)
+        except Exception:
+            log.debug("orphan sweep failed; using pypdf's", exc_info=True)
+            try:
+                writer.compress_identical_objects(remove_duplicates=False,
+                                                  remove_unreferenced=True)
+            except TypeError:          # pypdf < 6
+                writer.compress_identical_objects(remove_identicals=False,
+                                                  remove_orphans=True)
         with open(out, "wb") as fh:
             writer.write(fh)
         report(f"{msg} → {out.name}")
@@ -3374,16 +4428,37 @@ def _set_owner(path: Path, account: str) -> tuple[bool, str]:
             str(path), win32security.OWNER_SECURITY_INFORMATION, sd)
         return True, ""
     except Exception as exc:  # noqa: BLE001
-        return False, str(exc)
+        # pywin32 errors carry a readable reason in .strerror.
+        return False, str(getattr(exc, "strerror", None) or exc).strip().rstrip(".")
+
+
+def _report_warning(report: Report, message: str) -> None:
+    """Flag a result that succeeded only in part. The engine's report carries
+    ``.warn`` (the row then reads "done with warnings"); a plain callback just
+    gets the message as a log line."""
+    fn = getattr(report, "warn", None)
+    if fn is not None:
+        fn(message)
+    else:
+        report(f"Warning: {message}")
 
 
 def set_file_properties(src: Path, out_dir: Path, opt: dict,
                         report: Report) -> list[Path]:
     """Bulk-apply Windows file properties (Date Created, Date Modified, Owner) to
     a copy of each selected file — the original is never changed, and the copy's
-    *content* is byte-identical (only the file properties differ)."""
+    *content* is byte-identical (only the file properties differ).
+
+    If none of the requested properties can be set, the file fails (and no copy
+    is left behind); if only some can, it succeeds with a warning."""
     import os
     import shutil
+
+    # Check everything typed BEFORE copying: a bad date must not leave a copy.
+    created = _parse_dt(opt.get("date_created"))
+    modified = _parse_dt(opt.get("date_modified"))
+    owner = (opt.get("owner") or "").strip()
+    requested = created is not None or modified is not None or bool(owner)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     out = build_output_path(src, out_dir, src.suffix or "",
@@ -3391,16 +4466,18 @@ def set_file_properties(src: Path, out_dir: Path, opt: dict,
                             numbered=opt.get("same_as_source", False))
     shutil.copy2(src, out)   # exact bytes + original times as the starting point
 
-    created = _parse_dt(opt.get("date_created"))
-    modified = _parse_dt(opt.get("date_modified"))
-    owner = (opt.get("owner") or "").strip()
     changed: list[str] = []
+    problems: list[str] = []
 
     # Date Modified first (os.utime sets access+modify; keep access as-is).
     if modified is not None:
-        st = out.stat()
-        os.utime(out, (st.st_atime, modified.timestamp()))
-        changed.append("Date Modified")
+        try:
+            st = out.stat()
+            os.utime(out, (st.st_atime, modified.timestamp()))
+            changed.append("Date Modified")
+        except (OSError, ValueError, OverflowError) as exc:
+            problems.append(f"Couldn't set Date Modified "
+                            f"({getattr(exc, 'strerror', None) or exc}).")
 
     # Date Created (Windows only) — set after, so it can't clobber the above.
     if created is not None:
@@ -3408,9 +4485,10 @@ def set_file_properties(src: Path, out_dir: Path, opt: dict,
             if _set_creation_time(out, created):
                 changed.append("Date Created")
             else:
-                report("Note: Date Created can only be set on Windows — skipped.")
+                problems.append("Date Created can only be set on Windows.")
         except Exception as exc:  # noqa: BLE001
-            report(f"Note: couldn't set Date Created ({exc}).")
+            problems.append(f"Couldn't set Date Created "
+                            f"({getattr(exc, 'strerror', None) or exc}).")
 
     # Owner (Windows; needs admin).
     if owner:
@@ -3418,13 +4496,23 @@ def set_file_properties(src: Path, out_dir: Path, opt: dict,
         if ok:
             changed.append(f"Owner={owner}")
         else:
-            report(f"Note: couldn't set Owner ({err}). "
-                   "Run as administrator and use a valid Windows account.")
+            problems.append(
+                f"Couldn't set the owner to '{owner}' ({err}). Setting the owner "
+                "usually needs administrator rights, and the name must be a "
+                "Windows account on this PC.")
 
+    if requested and not changed:
+        # Nothing asked for was applied: an unchanged copy is not a result.
+        try:
+            out.unlink()
+        except OSError:
+            pass
+        raise ProcessError("None of the file properties could be set, so no copy "
+                           "was saved. " + " ".join(problems))
+    for p in problems:
+        _report_warning(report, p)
     if changed:
         report("Set " + ", ".join(changed) + f"  →  {out.name}")
-    elif created is not None or modified is not None or owner:
-        report(f"Saved a copy → {out.name} (see notes above for what couldn't be set).")
     else:
         report(f"No properties entered — copied unchanged → {out.name}")
     return [out]
@@ -3512,13 +4600,21 @@ def _pdf_ocr_run(src: Path, orig: Path, out_dir: Path, opt: dict,
     try:
         redo = bool(opt.get("ocr_redo"))
         todo, replaced = [], 0
+        form_users = None
         for i in range(doc.page_count):
             page = doc[i]
             if not _page_has_text(page):
                 todo.append(i)
-            elif redo and _remove_invisible_text(page) and not _page_has_text(page):
-                todo.append(i)            # an old OCR layer, now removed: read again
-                replaced += 1
+            elif (redo and _hidden_text_chars(page)
+                  and not _page_has_text(page, visible_only=True)):
+                # A scan with an old OCR layer: drop that layer, read it again.
+                # A page whose own visible text makes it searchable is left
+                # exactly as it is, its layer included — it isn't re-read.
+                if form_users is None:
+                    form_users = _form_page_users(doc)
+                if _remove_invisible_text(page, form_users):
+                    todo.append(i)
+                    replaced += 1
         kept = doc.page_count - len(todo)
         if not todo:
             # Nothing to recognise: every page already carries (visible or OCR)
@@ -3676,6 +4772,17 @@ def _sanitize_sheet(name: str) -> str:
     return (name.strip() or "Sheet")[:31]
 
 
+def _xl_append_text(ws, values) -> None:
+    """Append a row of text cells. openpyxl stores any string that starts with
+    '=' as a formula, so PDF text such as "=1+1" or "=HYPERLINK(...)" would be
+    run by Excel; keep those cells as plain text (with Excel's quote prefix)."""
+    ws.append(values)
+    for cell in ws[ws.max_row]:
+        if isinstance(cell.value, str) and cell.value.startswith("="):
+            cell.data_type = "s"
+            cell.quotePrefix = True
+
+
 def pdf_to_excel(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Path]:
     """Extract tables from a PDF into an .xlsx (one sheet per table); falls back
     to page text when no tables are detected."""
@@ -3696,7 +4803,7 @@ def pdf_to_excel(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pa
                 for ti, table in enumerate(page.extract_tables() or []):
                     ws = wb.create_sheet(_sanitize_sheet(f"P{pi + 1}_T{ti + 1}"))
                     for row in table:
-                        ws.append([("" if c is None else str(c)) for c in row])
+                        _xl_append_text(ws, [("" if c is None else str(c)) for c in row])
                     tables_found += 1
                 _progress(report, pi + 1, total)
             if not tables_found:
@@ -3704,7 +4811,7 @@ def pdf_to_excel(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pa
                 for pi, page in enumerate(pdf.pages):
                     ws = wb.create_sheet(_sanitize_sheet(f"Page {pi + 1}"))
                     for line in (page.extract_text() or "").splitlines():
-                        ws.append([line])
+                        _xl_append_text(ws, [line])
     except Exception as exc:
         raise ProcessError(f"Couldn't read '{src.name}' ({exc}).")
     if not wb.sheetnames:
@@ -3733,17 +4840,23 @@ def _office_com_to_pdf(app_name: str, src: Path, final: Path) -> bool:
         with _office_lock:          # serialise COM Office automation
             app = win32.DispatchEx(app_name)
             src_s, final_s = str(src.resolve()), str(final.resolve())
+            # Set BEFORE opening anything: no macro / VBA in the file may run.
             if app_name.startswith("Excel"):
                 try:
                     app.Visible = False
                 except Exception:
                     log.debug("could not hide the Office window", exc_info=True)
                 app.DisplayAlerts = False
-                wb = app.Workbooks.Open(src_s, ReadOnly=True)
+                app.AutomationSecurity = _MSO_AUTOMATION_SECURITY_FORCE_DISABLE
+                app.EnableEvents = False             # no Workbook_Open & co.
+                app.AskToUpdateLinks = False
+                wb = app.Workbooks.Open(src_s, UpdateLinks=0, ReadOnly=True)
                 wb.ExportAsFixedFormat(0, final_s)   # 0 = xlTypePDF
                 wb.Close(False)
             else:  # PowerPoint
-                pres = app.Presentations.Open(src_s, WithWindow=False)
+                app.AutomationSecurity = _MSO_AUTOMATION_SECURITY_FORCE_DISABLE
+                pres = app.Presentations.Open(src_s, ReadOnly=True,
+                                              WithWindow=False)
                 pres.SaveAs(final_s, 32)             # 32 = ppSaveAsPDF
                 pres.Close()
         return is_nonempty(final)
@@ -3862,27 +4975,58 @@ def _md_escape(text: str) -> str:
     return text.replace("\\", "\\\\").replace("|", "\\|")
 
 
+def _run_to_md(run) -> str:
+    t = run.text
+    if not t:
+        return ""
+    t = t.replace("\\", "\\\\")
+    bold = bool(run.bold)
+    italic = bool(run.italic)
+    name = (run.font.name or "").lower()
+    if "mono" in name or "courier" in name or "consol" in name:
+        return f"`{t}`"
+    if bold and italic:
+        return f"***{t}***"
+    if bold:
+        return f"**{t}**"
+    if italic:
+        return f"*{t}*"
+    return t
+
+
+def _hyperlink_url(link) -> str:
+    """External address of a python-docx Hyperlink (with any #fragment);
+    "" for a link that only jumps inside the document."""
+    try:
+        address = link.address or ""
+    except Exception:                       # noqa: BLE001
+        address = ""
+    if not address:
+        return ""
+    frag = getattr(link, "fragment", "") or ""
+    return f"{address}#{frag}" if frag and "#" not in address else address
+
+
 def _runs_to_md(para) -> str:
-    """Inline runs of a paragraph -> Markdown with **bold** / *italic* / `code`."""
+    """Inline content of a paragraph -> Markdown with **bold** / *italic* /
+    `code`, and hyperlinks as [text](url) (their text used to vanish because
+    ``para.runs`` skips runs inside a ``w:hyperlink``)."""
+    from docx.text.hyperlink import Hyperlink
     out = []
-    for run in para.runs:
-        t = run.text
-        if not t:
-            continue
-        t = t.replace("\\", "\\\\")
-        bold = bool(run.bold)
-        italic = bool(run.italic)
-        name = (run.font.name or "").lower()
-        if "mono" in name or "courier" in name or "consol" in name:
-            t = f"`{t}`"
+    for item in para.iter_inner_content():
+        if isinstance(item, Hyperlink):
+            t = "".join(_run_to_md(r) for r in item.runs)
+            if not t:
+                continue
+            url = _hyperlink_url(item)
+            if url:
+                t = t.replace("[", "\\[").replace("]", "\\]")
+                if any(ch in url for ch in " ()<>"):
+                    url = "<" + url.replace(" ", "%20").replace("<", "%3C").replace(">", "%3E") + ">"
+                t = f"[{t}]({url})"
+            out.append(t)
         else:
-            if bold and italic:
-                t = f"***{t}***"
-            elif bold:
-                t = f"**{t}**"
-            elif italic:
-                t = f"*{t}*"
-        out.append(t)
+            out.append(_run_to_md(item))
     return "".join(out).strip() or para.text.strip()
 
 
@@ -3925,47 +5069,54 @@ def _para_to_md(para) -> str:
 
 
 def _table_to_md(table) -> list[str]:
-    rows = []
+    grid = []
     for r in table.rows:
         cells = []
         for c in r.cells:
             text = " ".join(p.text for p in c.paragraphs)
             cells.append(" ".join(_md_escape(text).split()))   # collapse whitespace
-        rows.append("| " + " | ".join(cells) + " |")
-    if not rows:
+        grid.append(cells)
+    if not grid:
         return []
-    ncol = max(1, rows[0].count("|") - 1)
+    # Column count from the real cells (an escaped "\|" inside a cell is not a
+    # column border); pad short rows so every row has the same width.
+    ncol = max(1, max(len(r) for r in grid))
+    rows = ["| " + " | ".join(r + [""] * (ncol - len(r))) + " |" for r in grid]
     sep = "| " + " | ".join(["---"] * ncol) + " |"
     return [rows[0], sep] + rows[1:]
 
 
 def _docx_to_markdown(path: Path) -> str:
+    import re
+
     import docx
     from docx.oxml.ns import qn
     from docx.table import Table
     from docx.text.paragraph import Paragraph
 
     doc = docx.Document(str(path))
-    blocks: list[str] = []
+    list_item = re.compile(r"^\s*(?:[-*+]|\d+\.) ")
+    # (kind, markdown) per block; kind is "list", "table" or "text".
+    blocks: list[tuple[str, str]] = []
     for child in doc.element.body.iterchildren():
         if child.tag == qn("w:p"):
-            blocks.append(_para_to_md(Paragraph(child, doc)))
+            md = _para_to_md(Paragraph(child, doc))
+            if md.strip():
+                blocks.append(("list" if list_item.match(md) else "text", md))
         elif child.tag == qn("w:tbl"):
-            blocks.append("")
-            blocks.extend(_table_to_md(Table(child, doc)))
-            blocks.append("")
-    # Collapse 3+ blank lines down to a single blank line.
-    md_lines: list[str] = []
-    blank = 0
-    for line in blocks:
-        if line.strip() == "":
-            blank += 1
-            if blank <= 1:
-                md_lines.append("")
-        else:
-            blank = 0
-            md_lines.append(line)
-    return "\n".join(md_lines).strip() + "\n"
+            rows = _table_to_md(Table(child, doc))
+            if rows:
+                blocks.append(("table", "\n".join(rows)))
+    # Blocks are separated by a blank line (a single newline would merge two
+    # paragraphs into one); items of the same list stay together.
+    parts: list[str] = []
+    prev = None
+    for kind, md in blocks:
+        if parts:
+            parts.append("\n" if (prev == kind == "list") else "\n\n")
+        parts.append(md)
+        prev = kind
+    return "".join(parts).strip() + "\n"
 
 
 def word_to_md(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Path]:
@@ -3978,8 +5129,10 @@ def word_to_md(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Path
 
     work = src
     cleanup: Path | None = None
-    soffice = ensure_libreoffice(report)
+    # LibreOffice is only needed for non-.docx input or to repair a bad .docx;
+    # a normal .docx must not trigger finding / downloading it.
     if src.suffix.lower() != ".docx":
+        soffice = ensure_libreoffice(report)
         if not soffice:
             raise ProcessError(
                 f"'{src.name}' isn't a .docx. Converting .doc/.odt/.rtf to Markdown "
@@ -4001,7 +5154,8 @@ def word_to_md(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Path
             # mis-named — e.g. a legacy .doc or RTF saved with a .docx extension).
             # If LibreOffice is available, let it repair/normalise the file into a
             # clean .docx and retry, so the batch doesn't fail on a quirky file.
-            if cleanup is None and soffice is not None:
+            soffice = ensure_libreoffice(report) if cleanup is None else None
+            if soffice:
                 report("File needs repair — normalising via LibreOffice…")
                 try:
                     work = _lo_convert_to_docx(soffice, src)
@@ -4028,6 +5182,9 @@ def word_to_md(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Path
 def _grid_to_md(rows: list[list[str]]) -> str:
     """Render a 2-D grid of cell strings as a GitHub-flavoured Markdown table
     (first row = header)."""
+    import re
+    # A line break inside a cell would end the table row: fold it to a space.
+    rows = [[re.sub(r"\s*[\r\n]+\s*", " ", c or "") for c in r] for r in rows]
     rows = [r for r in rows if any((c or "").strip() for c in r)]
     if not rows:
         return ""
@@ -4098,6 +5255,7 @@ def _pptx_to_markdown(src: Path, report: Report) -> str:
             raise ProcessError(f"Couldn't read '{src.name}' ({exc}).")
     try:
         from pptx import Presentation
+        from pptx.shapes.group import GroupShape
         prs = Presentation(str(work))
         parts: list[str] = [f"# {src.stem}"]
         for i, slide in enumerate(prs.slides, 1):
@@ -4109,17 +5267,38 @@ def _pptx_to_markdown(src: Path, report: Report) -> str:
             title = (title_shape.text.strip() if title_shape and title_shape.text else "")
             title_id = getattr(title_shape, "shape_id", None)
             parts.append(f"## Slide {i}" + (f": {title}" if title else ""))
+            # Chunks in shape (reading) order: runs of bullet lines, and tables.
+            chunks: list[str] = []
             lines: list[str] = []
-            for shape in slide.shapes:
-                if not getattr(shape, "has_text_frame", False):
-                    continue
-                if title_id is not None and getattr(shape, "shape_id", None) == title_id:
-                    continue
-                for para in shape.text_frame.paragraphs:
-                    txt = "".join(r.text for r in para.runs).strip() or para.text.strip()
-                    if txt:
-                        lines.append("  " * max(0, para.level) + "- " + txt)
-            parts.append("\n".join(lines) if lines else "_(no text)_")
+
+            def walk(shapes) -> None:
+                for shape in shapes:
+                    if isinstance(shape, GroupShape):
+                        walk(shape.shapes)          # text inside grouped shapes
+                        continue
+                    if getattr(shape, "has_table", False):
+                        grid = [[cell.text for cell in row.cells]
+                                for row in shape.table.rows]
+                        table = _grid_to_md(grid)
+                        if table:
+                            if lines:
+                                chunks.append("\n".join(lines))
+                                lines.clear()
+                            chunks.append(table)
+                        continue
+                    if not getattr(shape, "has_text_frame", False):
+                        continue
+                    if title_id is not None and getattr(shape, "shape_id", None) == title_id:
+                        continue
+                    for para in shape.text_frame.paragraphs:
+                        txt = "".join(r.text for r in para.runs).strip() or para.text.strip()
+                        if txt:
+                            lines.append("  " * max(0, para.level) + "- " + txt)
+
+            walk(slide.shapes)
+            if lines:
+                chunks.append("\n".join(lines))
+            parts.append("\n\n".join(chunks) if chunks else "_(no text)_")
         return "\n\n".join(parts).strip() + "\n"
     finally:
         if cleanup is not None:
@@ -4193,20 +5372,105 @@ def to_markdown(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pat
 # =========================================================================
 # v5.4 — dedicated image tools: Resize, Convert, Watermark
 # =========================================================================
-def _save_image(im, out: Path, fmt: str, quality: int = 90) -> None:
-    """Save *im* to *out* in *fmt* (jpg/png/webp/tiff/bmp), handling mode."""
+# --- colour profiles (ICC) ----------------------------------------------------
+_ICC_FORMATS = ("jpg", "jpeg", "webp", "png", "tif", "tiff", "heic", "heif")
+
+
+def _icc_space(icc: bytes) -> str | None:
+    """'RGB', 'GRAY' or 'CMYK' — the colour space an ICC profile describes —
+    or None when the profile can't be read."""
+    try:
+        import io
+
+        from PIL import ImageCms
+        return ImageCms.ImageCmsProfile(io.BytesIO(icc)).profile.xcolor_space.strip().upper()
+    except Exception:
+        return None
+
+
+def _icc_fits(space: str | None, mode: str) -> bool:
+    """Can a profile of ``space`` describe pixels of ``mode`` as saved?"""
+    if space == "RGB":
+        return mode in ("RGB", "RGBA", "RGBX", "P")
+    if space == "GRAY":
+        return mode in ("L", "LA", "I", "I;16")
+    if space == "CMYK":
+        return mode == "CMYK"
+    return False
+
+
+def _saved_mode(im, fmt: str) -> str:
+    """The pixel mode ``_save_image`` writes ``im`` in for ``fmt``."""
+    if fmt in ("jpg", "jpeg"):
+        return "RGB"
+    if fmt == "webp":
+        return "RGBA" if im.mode in ("RGBA", "LA", "PA") else "RGB"
+    if fmt == "png":
+        return im.mode if im.mode in ("RGBA", "RGB", "P", "L") else "RGBA"
+    if fmt in ("heic", "heif"):
+        return im.mode if im.mode in ("RGB", "RGBA", "L") else "RGB"
+    return im.mode
+
+
+def _to_srgb(im, icc: bytes):
+    """``im`` with its pixel values converted from ``icc`` to sRGB, so it looks
+    the same in viewers that assume sRGB (BMP can't carry a profile; a CMYK
+    profile can't describe the RGB pixels a PNG/WebP/JPEG is written with)."""
+    import io
+
+    from PIL import ImageCms
+    alpha = im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info)
+    src_mode = {"P": "RGBA" if alpha else "RGB", "LA": "RGBA", "PA": "RGBA",
+                "I;16": "L", "I": "L", "1": "L"}.get(im.mode, im.mode)
+    if src_mode != im.mode:
+        im = im.convert(src_mode)
+    if im.mode == "L" and _icc_space(icc) == "RGB":     # grey pixels, RGB profile
+        im = im.convert("RGB")
+    out_mode = "RGBA" if im.mode == "RGBA" else "RGB"
+    if im.mode == "CMYK":
+        out_mode = "RGB"
+    src = ImageCms.ImageCmsProfile(io.BytesIO(icc))
+    dst = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB"))
+    out = ImageCms.profileToProfile(im, src, dst, outputMode=out_mode,
+                                    renderingIntent=ImageCms.Intent.PERCEPTUAL)
+    out.info = {k: v for k, v in im.info.items() if k != "icc_profile"}
+    return out
+
+
+def _colour_managed(im, fmt: str, icc: bytes | None):
+    """(image, profile to embed): keep the profile when ``fmt`` can carry it
+    and it fits the pixels as saved; otherwise convert the pixels to sRGB so
+    the colours still look right, and embed nothing."""
+    if not icc:
+        return im, None
+    if fmt in _ICC_FORMATS and _icc_fits(_icc_space(icc), _saved_mode(im, fmt)):
+        return im, icc
+    try:
+        return _to_srgb(im, icc), None
+    except Exception:
+        log.debug("couldn't convert the colour profile to sRGB", exc_info=True)
+        return im, None
+
+
+def _save_image(im, out: Path, fmt: str, quality: int = 90, icc: bytes | None = None) -> None:
+    """Save *im* to *out* in *fmt* (jpg/png/webp/tiff/bmp), handling mode and
+    the colour profile: ``icc`` (default: the image's own) is embedded, or the
+    pixels are converted to sRGB when *fmt* can't carry it — so colours never
+    silently change (an Adobe RGB photo saved untagged looks washed out)."""
     fmt = fmt.lower()
+    im, icc = _colour_managed(im, fmt, im.info.get("icc_profile") if icc is None else icc)
+    extra = {"icc_profile": icc} if icc else {}
     if fmt in ("jpg", "jpeg"):
         im = _flatten_rgb(im)          # transparency → white, not black
-        im.save(out, "JPEG", quality=quality, optimize=True, progressive=True)
+        im.save(out, "JPEG", quality=quality, optimize=True, progressive=True, **extra)
     elif fmt == "webp":
-        im.save(out, "WEBP", quality=quality, method=6)
+        im.save(out, "WEBP", quality=quality, method=6, **extra)
     elif fmt == "png":
         if im.mode not in ("RGBA", "RGB", "P", "L"):
             im = im.convert("RGBA")
-        im.save(out, "PNG", optimize=True)
+        im.save(out, "PNG", optimize=True, **extra)
     elif fmt in ("tif", "tiff"):
-        im.save(out, "TIFF")
+        im.save(out, "TIFF", **extra)
     elif fmt == "bmp":
         if im.mode not in ("RGB", "L", "P"):
             im = _flatten_rgb(im)
@@ -4214,9 +5478,46 @@ def _save_image(im, out: Path, fmt: str, quality: int = 90) -> None:
     elif fmt in ("heic", "heif"):
         if im.mode not in ("RGB", "RGBA", "L"):
             im = im.convert("RGB")
-        im.save(out, "HEIF", quality=quality)
+        im.save(out, "HEIF", quality=quality, **extra)
     else:
         im.save(out)
+
+
+_PAGE_FRAME_MS = 2000   # how long each page shows when pages become an animated WebP
+
+
+def _webp_timing(timing: dict | None) -> dict:
+    """Frame timing for an animated WebP. Pages (e.g. of a TIFF) carry none:
+    without it the WebP would flash through them in 0 ms, so each page shows
+    for 2 s, looping. A real animation keeps its own durations and loop."""
+    timing = dict(timing or {})
+    if not timing.get("duration"):
+        timing["duration"] = _PAGE_FRAME_MS
+        timing.setdefault("loop", 0)
+    return timing
+
+
+def _save_image_frames(frames: list, out: Path, fmt: str, quality: int = 90,
+                       timing: dict | None = None, icc: bytes | None = None) -> None:
+    """Save one image, or several pages / frames as a multi-page TIFF or an
+    animated WebP (frame durations and loop carried over). ``icc`` is the
+    source's colour profile: embedded, or applied to the pixels (sRGB) when
+    the format can't carry it."""
+    fmt = fmt.lower()
+    if icc is None:
+        icc = frames[0].info.get("icc_profile")
+    if len(frames) == 1 or fmt not in _MULTI_PAGE_FMTS:
+        _save_image(frames[0], out, fmt, quality, icc=icc or b"")
+        return
+    managed = [_colour_managed(f, fmt, icc) for f in frames]
+    frames = [f for f, _ in managed]
+    keep = managed[0][1]
+    extra = {"icc_profile": keep} if keep else {}
+    if fmt == "webp":
+        frames[0].save(out, "WEBP", quality=quality, method=6, save_all=True,
+                       append_images=frames[1:], **_webp_timing(timing), **extra)
+    else:
+        frames[0].save(out, "TIFF", save_all=True, append_images=frames[1:], **extra)
 
 
 _IMG_EXT = {"jpg": ".jpg", "jpeg": ".jpg", "png": ".png", "webp": ".webp",
@@ -4229,41 +5530,56 @@ def image_resize(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pa
 
     if src.suffix.lower() not in IMAGE_EXTS:
         raise ProcessError(f"Unsupported image type: {src.suffix}")
+    ext = src.suffix.lower()
+    if ext not in IMAGE_EXTS:
+        ext = ".png"
     try:
         im = Image.open(src)
         im.load()
+        pages = _page_count(im)
+        # phone photos: width/height as displayed; every page of a multi-page
+        # TIFF / animated WebP when the output keeps them
+        frames, timing = _read_frames(im, ext.lstrip(".") in _MULTI_PAGE_FMTS)
     except Exception as exc:
         raise ProcessError(f"Couldn't open '{src.name}' ({exc}).")
-    im = _upright(im)                  # phone photos: width/height as displayed
-    w, h = im.size
     mode = opt.get("mode", "dimensions")
     if mode == "percent":
         pct = _clampi(opt.get("percent", 50), 1, 1000, 50) / 100.0
-        nw, nh = max(1, int(w * pct)), max(1, int(h * pct))
     else:
         tw = _clampi(opt.get("width", 0), 0, 60000, 0)
         th = _clampi(opt.get("height", 0), 0, 60000, 0)
         keep = bool(opt.get("keep_aspect", True))
         if not tw and not th:
             raise ProcessError("Enter a width and/or height (px).")
+
+    def _new_size(w: int, h: int) -> tuple[int, int]:
+        if mode == "percent":
+            return max(1, int(w * pct)), max(1, int(h * pct))
         if tw and th and not keep:
-            nw, nh = tw, th
-        elif tw and th:
+            return tw, th
+        if tw and th:
             r = min(tw / w, th / h)
-            nw, nh = max(1, int(w * r)), max(1, int(h * r))
-        elif tw:
-            nw, nh = tw, max(1, int(h * tw / w))
-        else:
-            nh, nw = th, max(1, int(w * th / h))
-    im = im.resize((nw, nh), Image.LANCZOS)
-    ext = src.suffix.lower()
-    if ext not in IMAGE_EXTS:
-        ext = ".png"
+            return max(1, int(w * r)), max(1, int(h * r))
+        if tw:
+            return tw, max(1, int(h * tw / w))
+        return max(1, int(w * th / h)), th
+
+    sizes = [_new_size(*f.size) for f in frames]
+    for sw, sh in sizes:                   # refuse a giant result before allocating
+        _check_output_pixels(sw, sh, "resized image")
+    w, h = frames[0].size
+    nw, nh = sizes[0]
+    frames = [f.resize(sz, Image.LANCZOS) for f, sz in zip(frames, sizes)]
     out = build_output_path(src, out_dir, ext, name_suffix="_resized",
                             overwrite=opt.get("overwrite", False),
                             numbered=opt.get("same_as_source", False))
-    _save_image(im, out, ext.lstrip("."), _clampi(opt.get("quality", 90), 5, 100, 90))
-    report(f"{w}×{h} → {nw}×{nh}  ({out.name})")
+    _save_image_frames(frames, out, ext.lstrip("."),
+                       _clampi(opt.get("quality", 90), 5, 100, 90), timing,
+                       icc=im.info.get("icc_profile") or b"")
+    many = f", {len(frames)} pages" if len(frames) > 1 else ""
+    report(f"{w}×{h} → {nw}×{nh}{many}  ({out.name})")
+    if len(frames) < pages:
+        _report_pages_dropped(report, src, pages, ext)
     return [out]
 
 
@@ -4277,13 +5593,19 @@ def image_convert(src: Path, out_dir: Path, opt: dict, report: Report) -> list[P
     try:
         im = Image.open(src)
         im.load()
+        pages = _page_count(im)
+        frames, timing = _read_frames(im, str(fmt).lower() in _MULTI_PAGE_FMTS)
     except Exception as exc:
         raise ProcessError(f"Couldn't open '{src.name}' ({exc}).")
-    im = _upright(im)
     out = build_output_path(src, out_dir, ext, overwrite=opt.get("overwrite", False),
                             numbered=opt.get("same_as_source", False))
-    _save_image(im, out, fmt, _clampi(opt.get("quality", 90), 5, 100, 90))
-    report(f"{src.suffix.lstrip('.').upper()} → {ext.lstrip('.').upper()}  ({out.name})")
+    _save_image_frames(frames, out, fmt, _clampi(opt.get("quality", 90), 5, 100, 90),
+                       timing, icc=im.info.get("icc_profile") or b"")
+    many = f", {len(frames)} pages" if len(frames) > 1 else ""
+    report(f"{src.suffix.lstrip('.').upper()} → {ext.lstrip('.').upper()}{many}  "
+           f"({out.name})")
+    if len(frames) < pages:
+        _report_pages_dropped(report, src, pages, ext)
     return [out]
 
 
@@ -4299,71 +5621,99 @@ def _load_font(size: int):
 
 
 def image_watermark(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Path]:
-    """Stamp text or a logo across the centre of an image."""
+    """Stamp text or a logo across the centre of an image (every page of a
+    multi-page TIFF / every frame of an animated WebP)."""
     from PIL import Image
 
     if src.suffix.lower() not in IMAGE_EXTS:
         raise ProcessError(f"Unsupported image type: {src.suffix}")
+    ext = src.suffix.lower()
     try:
-        base = _upright(Image.open(src)).convert("RGBA")
+        im = Image.open(src)
+        pages = _page_count(im)
+        frames, timing = _read_frames(im, ext.lstrip(".") in _MULTI_PAGE_FMTS)
+        icc = im.info.get("icc_profile") or b""
+        if icc and _icc_space(icc) != "RGB":
+            # A CMYK / grey profile can't describe the RGBA the stamp is drawn
+            # in: convert the colours to sRGB first, so they don't shift.
+            try:
+                frames = [_to_srgb(f, icc) for f in frames]
+                icc = b""
+            except Exception:
+                log.debug("couldn't colour-manage the watermark source", exc_info=True)
+        frames = [f.convert("RGBA") for f in frames]
     except Exception as exc:
         raise ProcessError(f"Couldn't open '{src.name}' ({exc}).")
     opacity = _clampi(opt.get("opacity", 25), 1, 100, 25) / 100.0
     rotation = _clampi(opt.get("rotation", 30), -180, 180, 30)
-    bw, bh = base.size
-    overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
 
     if opt.get("wm_type", "text") == "image":
         raw = (opt.get("image_path") or "").strip()
         if not raw or not Path(raw).exists():
             raise ProcessError("Choose a logo / image for the watermark.")
         try:
-            logo = _upright(Image.open(raw)).convert("RGBA")
+            logo_src = _upright(Image.open(raw)).convert("RGBA")
         except Exception as exc:
             raise ProcessError(f"Couldn't open logo ({exc}).")
         scale = _clampi(opt.get("scale", 40), 5, 100, 40) / 100.0
-        tw = max(1, int(bw * scale))
-        th = max(1, int(logo.height * tw / logo.width))
-        logo = logo.resize((tw, th), Image.LANCZOS)
-        if opacity < 1.0:
-            logo.putalpha(logo.split()[3].point(lambda a: int(a * opacity)))
-        if rotation % 360:
-            logo = logo.rotate(rotation, expand=True, resample=Image.BICUBIC)
-        overlay.alpha_composite(logo, ((bw - logo.width) // 2, (bh - logo.height) // 2))
+
+        def _stamp(base):
+            bw, bh = base.size
+            overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+            tw = max(1, int(bw * scale))
+            th = max(1, int(logo_src.height * tw / logo_src.width))
+            _check_output_pixels(tw, th, "scaled watermark logo")
+            logo = logo_src.resize((tw, th), Image.LANCZOS)
+            if opacity < 1.0:
+                logo.putalpha(logo.split()[3].point(lambda a: int(a * opacity)))
+            if rotation % 360:
+                logo = logo.rotate(rotation, expand=True, resample=Image.BICUBIC)
+            overlay.alpha_composite(logo, ((bw - logo.width) // 2,
+                                           (bh - logo.height) // 2))
+            return Image.alpha_composite(base, overlay)
     else:
         from PIL import ImageDraw
         text = (opt.get("text") or "").strip()
         if not text:
             raise ProcessError("Enter the watermark text.")
-        size = _clampi(opt.get("font_size", max(24, bw // 12)), 6, 2000,
-                       max(24, bw // 12))
-        font = _load_font(size)
         col = {"gray": (128, 128, 128), "red": (200, 30, 30),
                "blue": (33, 70, 160), "black": (0, 0, 0),
                "white": (255, 255, 255)}.get(opt.get("color", "gray"),
                                              (128, 128, 128))
         alpha = int(opacity * 255)
-        tmp = Image.new("RGBA", base.size, (0, 0, 0, 0))
-        d = ImageDraw.Draw(tmp)
-        try:
-            box = d.textbbox((0, 0), text, font=font)
-            tw, th = box[2] - box[0], box[3] - box[1]
-        except Exception:
-            tw, th = d.textlength(text, font=font), size
-        d.text(((bw - tw) / 2, (bh - th) / 2), text, font=font, fill=col + (alpha,))
-        if rotation % 360:
-            tmp = tmp.rotate(rotation, expand=False, resample=Image.BICUBIC)
-        overlay = tmp
 
-    out_img = Image.alpha_composite(base, overlay)
-    ext = src.suffix.lower()
-    if ext in (".jpg", ".jpeg", ".bmp"):
-        out_img = out_img.convert("RGB")
+        def _stamp(base):
+            bw, bh = base.size
+            size = _clampi(opt.get("font_size", max(24, bw // 12)), 6, 2000,
+                           max(24, bw // 12))
+            font = _load_font(size)
+            tmp = Image.new("RGBA", base.size, (0, 0, 0, 0))
+            d = ImageDraw.Draw(tmp)
+            try:
+                box = d.textbbox((0, 0), text, font=font)
+                tw, th = box[2] - box[0], box[3] - box[1]
+            except Exception:
+                tw, th = d.textlength(text, font=font), size
+            d.text(((bw - tw) / 2, (bh - th) / 2), text, font=font, fill=col + (alpha,))
+            if rotation % 360:
+                tmp = tmp.rotate(rotation, expand=False, resample=Image.BICUBIC)
+            return Image.alpha_composite(base, tmp)
+
+    out_frames = []
+    for f in frames:
+        _check_cancel(report)
+        out_img = _stamp(f)
+        if ext in (".jpg", ".jpeg", ".bmp"):
+            out_img = out_img.convert("RGB")
+        out_frames.append(out_img)
     out = build_output_path(src, out_dir, ext if ext in IMAGE_EXTS else ".png",
                             name_suffix="_watermarked",
                             overwrite=opt.get("overwrite", False),
                             numbered=opt.get("same_as_source", False))
-    _save_image(out_img, out, (ext.lstrip(".") or "png"),
-                _clampi(opt.get("quality", 90), 5, 100, 90))
-    report(f"Watermarked → {out.name}")
+    _save_image_frames(out_frames, out, (ext.lstrip(".") or "png"),
+                       _clampi(opt.get("quality", 90), 5, 100, 90), timing, icc=icc)
+    many = f" ({len(out_frames)} pages)" if len(out_frames) > 1 else ""
+    report(f"Watermarked{many} → {out.name}")
+    if len(out_frames) < pages:
+        _report_pages_dropped(report, src, pages, ext)
     return [out]

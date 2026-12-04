@@ -31,6 +31,30 @@ from mico360.theme import palette
 from mico360.ui.widgets import Card, section_label, tip
 
 
+def _connect_finish_on_gui(parent, thread, worker, fn) -> None:
+    """Run ``fn(ok, info)`` on the GUI thread when ``worker.finished`` fires.
+
+    A plain closure connected to a signal of a worker that lives on a QThread
+    runs on *that* thread — so the completion code (closing the progress
+    dialog, message boxes, ``thread.wait()``) ran on the worker thread: Qt
+    warned "Thread tried to wait on itself" and the dialog never closed. A
+    receiver QObject living on the GUI thread makes the connection queued, so
+    ``fn`` always runs on the GUI thread. The thread and worker are freed once
+    the thread has stopped."""
+    from PySide6.QtCore import QObject, Slot
+
+    class _Relay(QObject):
+        @Slot(bool, str)
+        def deliver(self, ok, info):
+            fn(ok, info)
+
+    relay = _Relay(parent)              # created here, on the GUI thread
+    worker.finished.connect(relay.deliver)
+    thread.finished.connect(worker.deleteLater)
+    thread.finished.connect(thread.deleteLater)
+    thread.finished.connect(relay.deleteLater)
+
+
 class SettingsPage(QWidget):
     themeChanged = Signal(str)
 
@@ -350,8 +374,8 @@ class SettingsPage(QWidget):
         self.btn_ai_test.setObjectName("Ghost")
         self.btn_ai_test.setCursor(Qt.PointingHandCursor)
         tip(self.btn_ai_test,
-            "Save, then ask the server which models this key may use. Nothing "
-            "is generated and no document is sent.")
+            "Save, then check the key and ask the server which models it offers. "
+            "Nothing is generated and no document is sent.")
         self.btn_ai_test.clicked.connect(self._test_ai)
         brow.addWidget(self.btn_ai_save)
         brow.addWidget(self.btn_ai_test)
@@ -363,12 +387,9 @@ class SettingsPage(QWidget):
         self.ai_status.setWordWrap(True)
         card.add(self.ai_status)
 
-        note = QLabel(
-            "Your API key is encrypted on this computer"
-            + (" using Windows account protection."
-               if ai_core.is_strongly_protected()
-               else " (basic protection on this platform).")
-            + " Document text is only sent when you ask for a suggestion.")
+        # Wording follows how the saved key is REALLY stored (DPAPI or only
+        # obfuscated), refreshed after each save.
+        note = self.ai_key_note = QLabel(self._ai_key_note_text())
         note.setObjectName("Muted")
         note.setWordWrap(True)
         card.add(note)
@@ -465,15 +486,12 @@ class SettingsPage(QWidget):
             t.stop()
         self._models_again = False
         self._end_models_thread()
-        tt = getattr(self, "_test_thread", None)
-        if tt is not None:
-            try:
-                tt.quit()
-                tt.wait(3000)
-            except RuntimeError:
-                pass
-        self._test_thread = None
-        self._test_worker = None
+        # A running "Test connection" is left alone: it is a daemon Python
+        # thread (bg.run_in_background), not a QThread — there is nothing to
+        # quit, and joining it would freeze the window for up to the connection
+        # timeout. Its result is delivered on the UI thread when it finishes
+        # (never after the page is deleted), and _test_thread stays set until
+        # then so the button isn't re-enabled while the test is still running.
 
     def _start_model_timer(self) -> None:
         """Re-check availability periodically while Settings is open."""
@@ -654,6 +672,12 @@ class SettingsPage(QWidget):
         cfg.api_key = typed or ai_core.stored_key_for(cfg.effective_base_url)
         return cfg, typed
 
+    @staticmethod
+    def _ai_key_note_text() -> str:
+        from mico360.core import ai as ai_core
+        return (ai_core.key_protection_note()
+                + " Document text is only sent when you ask for a suggestion.")
+
     def _save_ai(self) -> bool:
         """Save the AI settings; False (and nothing saved) when the address of
         your own API isn't usable — the reason is shown under the buttons."""
@@ -680,6 +704,7 @@ class SettingsPage(QWidget):
                 settings.ai_custom_models = (list(settings.ai_custom_models)
                                              + [cfg.model])
         ai_core.save_config(cfg, api_key=typed if typed else None)
+        self.ai_key_note.setText(self._ai_key_note_text())
         self.ai_key.clear()          # never keep the secret on screen
         self._sync_ai_fields()
         self.ai_status.setTextFormat(Qt.PlainText)
@@ -903,19 +928,21 @@ class SettingsPage(QWidget):
         worker.prog.connect(dlg.setValue)
         worker.text.connect(dlg.setLabelText)
 
-        def _fin(ok, info):
+        def _fin(ok, info):              # runs on the GUI thread
             thread.quit()
             thread.wait(3000)
+            # Read Cancel first: closing a QProgressDialog emits canceled().
+            cancelled = state["cancel"]
             dlg.close()
             if ok:
                 QMessageBox.information(self, "OCR language",
                                         f"{label} OCR is ready.")
-            elif not state["cancel"]:
+            elif not cancelled:
                 QMessageBox.warning(self, "OCR language",
                                     f"Couldn't download {label}:\n{info}")
             self._refresh_ocr_lang_status()
 
-        worker.finished.connect(_fin)
+        _connect_finish_on_gui(self, thread, worker, _fin)
         self._ocr_lang_thread = (thread, worker)   # keep refs alive
         self.btn_ocr_lang.setEnabled(False)
         thread.start()
@@ -998,10 +1025,10 @@ class SettingsPage(QWidget):
             from mico360 import shell_integration as _si
             card.add(section_label("Windows integration"))
             self.chk_shell = QCheckBox(
-                'Add "MICO360 Toolkit" to the File Explorer right-click menu')
+                'Add "MICO360 Doc Toolkit" to the File Explorer right-click menu')
             tip(self.chk_shell,
                 "When you right-click a supported file (PDF, image, Office, "
-                "SVG) in File Explorer, a MICO360 Toolkit submenu lets you send "
+                "SVG) in File Explorer, a MICO360 Doc Toolkit submenu lets you send "
                 "it straight to the matching tool — already loaded.")
             self.chk_shell.setChecked(_si.is_registered())
             self.chk_shell.toggled.connect(self._toggle_shell_menu)
@@ -1087,15 +1114,26 @@ class SettingsPage(QWidget):
     def _refresh_engine_status(self) -> None:
         import sys
 
+        from mico360.core import engines as _engines
         from mico360.core.deps import find_libreoffice as _find_lo
         lo = _find_lo()
-        if lo:
+        on_windows = sys.platform.startswith("win")
+        if lo and _engines.is_engine_installed():
+            # The app's own engine: offer a real re-download (repair).
             self.engine_status.setText(
                 "Conversion engine: ready ✓  — used for Office → PDF and "
                 "Document → Markdown.")
             self.btn_engine.setText("Re-download engine")
-            self.btn_engine.setEnabled(True)
-        elif sys.platform.startswith("win"):
+            self.btn_engine.setEnabled(on_windows)
+        elif lo:
+            # A LibreOffice installed on this computer (or a set path) is used;
+            # there is nothing of ours to re-download.
+            self.engine_status.setText(
+                "Conversion engine: ready ✓  — using the LibreOffice installed on "
+                "this computer for Office → PDF and Document → Markdown.")
+            self.btn_engine.setText("Download engine now")
+            self.btn_engine.setEnabled(on_windows)
+        elif on_windows:
             self.engine_status.setText(
                 "Conversion engine: not installed. It downloads automatically "
                 "(~340 MB, one time) the first time you convert an Office file — "
@@ -1120,6 +1158,9 @@ class SettingsPage(QWidget):
         dlg.setValue(0)
         state = {"cancel": False}
         dlg.canceled.connect(lambda: state.__setitem__("cancel", True))
+        # "Re-download engine" really re-downloads (the old engine is kept
+        # until the new one is in place); "Download engine now" doesn't force.
+        force = self.btn_engine.text().startswith("Re-download")
 
         class _Worker(QObject):
             prog = Signal(int)
@@ -1138,7 +1179,8 @@ class SettingsPage(QWidget):
 
                 try:
                     from mico360.core import engines
-                    path = engines.download_engine(_Rep(), lambda: state["cancel"])
+                    path = engines.download_engine(_Rep(), lambda: state["cancel"],
+                                                   force=force)
                     outer.finished.emit(True, path)
                 except Exception as exc:  # noqa: BLE001
                     outer.finished.emit(False, str(exc))
@@ -1150,19 +1192,21 @@ class SettingsPage(QWidget):
         worker.prog.connect(dlg.setValue)
         worker.text.connect(dlg.setLabelText)
 
-        def _fin(ok, info):
+        def _fin(ok, info):              # runs on the GUI thread
             thread.quit()
             thread.wait(3000)
+            # Read Cancel first: closing a QProgressDialog emits canceled().
+            cancelled = state["cancel"]
             dlg.close()
             if ok:
                 QMessageBox.information(self, "Conversion engine",
                                         "The conversion engine is ready.")
-            elif not state["cancel"]:
+            elif not cancelled:
                 QMessageBox.warning(self, "Conversion engine",
                                     f"Couldn't download the engine:\n{info}")
             self._refresh_engine_status()
 
-        worker.finished.connect(_fin)
+        _connect_finish_on_gui(self, thread, worker, _fin)
         self._engine_thread = (thread, worker)   # keep refs alive
         self.btn_engine.setEnabled(False)
         thread.start()

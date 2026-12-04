@@ -29,6 +29,23 @@ param(
 )
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
+
+# Run a native command quietly and return its exit code. Under
+# $ErrorActionPreference = "Stop", Windows PowerShell 5.1 turns REDIRECTED
+# native stderr (e.g. gh's "not logged in" / "release not found") into a
+# terminating error, so the preference is relaxed to Continue for this call
+# only and always restored.
+function Invoke-NativeQuiet {
+    param([Parameter(Mandatory = $true)][string]$Exe, [string[]]$ArgList = @())
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $Exe @ArgList *> $null
+        return $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
 Set-Location $Root
 
 # --- read version from mico360/__init__.py -------------------------------
@@ -107,8 +124,8 @@ if ($gh) {
     Write-Host "Publishing release via GitHub CLI..." -ForegroundColor Cyan
     $notesArg = if ($haveNotes) { @("--notes-file", $notesPath) } else { @("--generate-notes") }
     # Create the release if it doesn't exist; otherwise just upload assets.
-    & gh release view $Tag *> $null
-    if ($LASTEXITCODE -ne 0) {
+    # "release not found" arrives on stderr - see Invoke-NativeQuiet.
+    if ((Invoke-NativeQuiet -Exe $gh.Source -ArgList @("release", "view", $Tag)) -ne 0) {
         & gh release create $Tag @Assets --title "$Tag" @notesArg
     } else {
         Write-Host "Release $Tag exists; uploading/replacing assets." -ForegroundColor Yellow

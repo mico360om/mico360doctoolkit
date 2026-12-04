@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import subprocess
@@ -30,6 +31,8 @@ import urllib.request
 from dataclasses import dataclass
 
 from mico360 import __version__
+
+log = logging.getLogger("mico360.updater")   # stdlib only: no Qt import here
 
 # --- Configure your GitHub repository here -------------------------------
 # Repo: https://github.com/mico360om/mico360doctoolkit
@@ -485,8 +488,9 @@ def cleanup_downloads(keep_asset: str | None = None, dest_dir: str | None = None
 
 
 # Installers download() has verified in this process: normcase(path) ->
-# (sha256, size, mtime_ns). apply_and_exit() refuses anything not in here (or
-# not matching an explicitly supplied hash).
+# (sha256, size, mtime_ns). Only the recorded DIGEST is trusted: is_verified()
+# and apply_and_exit() always re-hash the file against it (or against an
+# explicitly supplied hash) rather than trusting size + mtime.
 _VERIFIED: dict[str, tuple[str, int, int]] = {}
 
 
@@ -496,24 +500,74 @@ def _mark_verified(path: str, sha: str) -> None:
                                                           st.st_mtime_ns)
 
 
+def _expected_sha(path: str, sha256: str | None) -> str:
+    """The digest ``path`` must have: the explicit ``sha256`` (from the
+    release's ``.sha256`` sidecar) when given, else the one download() recorded
+    in this session. Empty when neither is known."""
+    want = (sha256 or "").strip().lower()
+    if _is_sha256(want):
+        return want
+    rec = _VERIFIED.get(os.path.normcase(os.path.abspath(path)))
+    return rec[0] if rec and _is_sha256(rec[0]) else ""
+
+
 def is_verified(path: str, sha256: str | None = None) -> bool:
-    """True if ``path`` is an installer whose SHA-256 has been checked — by
-    download() in this session (and unchanged since), or against ``sha256``."""
+    """True if ``path`` hashes to the expected SHA-256 — ``sha256`` when given,
+    else the digest download() recorded for it in this session.
+
+    The file is always RE-HASHED: a recorded (size, mtime) is not trusted, since
+    a same-length tamper can restore the mtime."""
+    want = _expected_sha(path, sha256)
+    if not want:
+        return False
     try:
-        st = os.stat(path)
+        return _sha256_file(path) == want
     except OSError:
         return False
-    rec = _VERIFIED.get(os.path.normcase(os.path.abspath(path)))
-    want = (sha256 or "").strip().lower()
-    if (rec and rec[1] == st.st_size and rec[2] == st.st_mtime_ns
-            and (not want or rec[0] == want)):
-        return True
-    if _is_sha256(want):
+
+
+def _open_deny_write(path: str):
+    """Windows: open ``path`` for reading while DENYING other writers and
+    deleters/renamers for as long as the handle stays open (share mode
+    FILE_SHARE_READ only). Returns a binary file object, or None when that isn't
+    possible (not Windows, or another program already has it open for writing)."""
+    if not sys.platform.startswith("win"):
+        return None
+    try:
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        create = k32.CreateFileW
+        create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                           wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
+                           wintypes.HANDLE]
+        create.restype = wintypes.HANDLE
+        GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING = 0x80000000, 0x1, 3
+        FILE_ATTRIBUTE_NORMAL = 0x80
+        h = create(os.path.abspath(path), GENERIC_READ, FILE_SHARE_READ, None,
+                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, None)
+        if h is None or h == wintypes.HANDLE(-1).value:
+            log.warning("could not lock the installer against writes (error %s)",
+                        ctypes.get_last_error())
+            return None
         try:
-            return _sha256_file(path) == want
+            fd = msvcrt.open_osfhandle(h, os.O_RDONLY | getattr(os, "O_BINARY", 0))
         except OSError:
-            return False
-    return False
+            k32.CloseHandle(wintypes.HANDLE(h))
+            return None
+        return os.fdopen(fd, "rb")
+    except Exception:            # noqa: BLE001 - fall back to a plain re-hash
+        log.debug("deny-write open unavailable", exc_info=True)
+        return None
+
+
+def _sha256_fh(fh) -> str:
+    h = hashlib.sha256()
+    for block in iter(lambda: fh.read(1 << 20), b""):
+        h.update(block)
+    return h.hexdigest().lower()
 
 
 _NO_CHECKSUM_MSG = (
@@ -710,16 +764,37 @@ def apply_and_exit(setup_path: str, sha256: str | None = None) -> None:
     * macOS — open the downloaded ``.dmg`` so the user can drag the new app into
       Applications (the standard, signing-free update flow).
     """
-    if not is_verified(setup_path, sha256):
-        raise RuntimeError("The installer hasn't passed its checksum check, so it "
+    refused = RuntimeError("The installer hasn't passed its checksum check, so it "
                            "won't be started. Please download the update again.")
-    if sys.platform == "darwin":
-        subprocess.Popen(["open", setup_path], close_fds=True)
-        return
-    args = [setup_path, "/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS",
-            "/NOCANCEL"]
-    creationflags = 0x08000000 if sys.platform.startswith("win") else 0  # no console
-    subprocess.Popen(args, close_fds=True, creationflags=creationflags)
+    want = _expected_sha(setup_path, sha256)
+    if not want:
+        raise refused
+    # Re-hash RIGHT before launching. On Windows the file is hashed through a
+    # handle that denies other writers, and that handle stays open until the
+    # installer process has started (by then Windows has mapped the image, which
+    # blocks writes on its own), so the bytes checked are the bytes run.
+    # Residual race: on macOS, or if another program already holds the file
+    # open for writing (the lock then can't be taken), the hash is taken just
+    # before launch without a lock. The installer is not code-signed.
+    locked = _open_deny_write(setup_path)
+    try:
+        try:
+            got = _sha256_fh(locked) if locked else _sha256_file(setup_path)
+        except OSError:
+            got = ""
+        if got != want:
+            log.warning("installer %s failed its pre-launch checksum", setup_path)
+            raise refused
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", setup_path], close_fds=True)
+            return
+        args = [setup_path, "/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS",
+                "/NOCANCEL"]
+        creationflags = 0x08000000 if sys.platform.startswith("win") else 0  # no console
+        subprocess.Popen(args, close_fds=True, creationflags=creationflags)
+    finally:
+        if locked is not None:
+            locked.close()
 
 
 def is_configured() -> bool:

@@ -6,7 +6,7 @@
 ; ..\vendor and installed alongside the app. See vendor\README.md.
 
 #define AppName "MICO360 Doc Toolkit"
-#define AppVersion "7.6.2"
+#define AppVersion "7.7.0"
 #define AppPublisher "MICO360"
 #define AppExeName "MICO360DocToolkit.exe"
 
@@ -51,7 +51,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional icons:"
 ; Optional, and remembered for upgrades (Inno re-uses the previous choice).
-Name: "shellmenu"; Description: "Add ""MICO360 Toolkit"" to the File Explorer right-click menu"; GroupDescription: "Integration:"
+Name: "shellmenu"; Description: "Add ""MICO360 Doc Toolkit"" to the File Explorer right-click menu"; GroupDescription: "Integration:"
 
 [InstallDelete]
 ; Upgrades: wipe the previous PyInstaller payload first so libraries dropped or
@@ -73,7 +73,7 @@ Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
 
 [Run]
-; Register the "MICO360 Toolkit" right-click menu for supported file types
+; Register the "MICO360 Doc Toolkit" right-click menu for supported file types
 ; (per-user, HKCU — no admin needed). Runs hidden and doesn't block the wizard.
 ; runasoriginaluser: Setup runs elevated, possibly as a DIFFERENT admin account
 ; (over-the-shoulder UAC); the menu must land in the logged-in user's HKCU.

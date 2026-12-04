@@ -128,29 +128,220 @@ def explain_failure(exc: BaseException, sources=()) -> str:
     return ""
 
 
-# Placeholders reserved by the current worker thread, so the engine can remove
-# the ones a failed / cancelled unit never filled (a 0-byte file with a real-
-# looking name is worse than no file at all).
+# Outputs handed out to the unit running on the current worker thread, so the
+# engine can undo a failed / cancelled unit completely: remove every file it
+# started (a half-written PDF or a 0-byte placeholder with a real-looking name
+# is worse than no file at all) and put back any file it was about to replace.
 _tls = threading.local()
 
+# Suffix of the hidden copy an "Overwrite same-named files" target is moved to
+# while its unit runs. Put back if the unit fails, deleted once it succeeds.
+BACKUP_SUFFIX = ".mico-bak"
 
-def begin_reservations() -> None:
-    """Start tracking placeholders reserved on this thread (engine, per unit)."""
+
+def _norm(path) -> str:
+    """A comparable form of *path*: absolute, links resolved, case-folded where
+    the file system ignores case."""
+    try:
+        return os.path.normcase(os.path.realpath(str(path)))
+    except (OSError, ValueError):
+        return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _file_key(path):
+    """(device, inode) of an existing file, to spot the same file reached by a
+    different name (a hard link, a short 8.3 name…). None when unknown."""
+    try:
+        st = os.stat(str(path))
+    except (OSError, ValueError):
+        return None
+    return (st.st_dev, st.st_ino) if st.st_ino else None
+
+
+class OutputGuard:
+    """What one batch must never write over, consulted whenever an output name
+    is handed out: the batch's own input files, and every output name already
+    handed out in this batch (so with "Overwrite same-named files" on, two
+    same-named inputs from different folders can't overwrite each other's
+    result — the second gets a numbered name instead)."""
+
+    def __init__(self, inputs=()):
+        self._raw = [Path(p) for p in (inputs or [])]
+        self._inputs: set[str] | None = None   # resolved lazily, off the GUI thread
+        self._keys: set = set()
+        self._claimed: set[str] = set()
+        self._lock = threading.Lock()
+
+    def _ensure(self) -> None:
+        with self._lock:
+            if self._inputs is not None:
+                return
+            self._inputs = {_norm(p) for p in self._raw}
+            self._keys = {k for k in (_file_key(p) for p in self._raw) if k}
+
+    def is_input(self, path) -> bool:
+        self._ensure()
+        if _norm(path) in self._inputs:
+            return True
+        if self._keys:
+            k = _file_key(path)
+            return k is not None and k in self._keys
+        return False
+
+    def is_claimed(self, path) -> bool:
+        with self._lock:
+            return _norm(path) in self._claimed
+
+    def claim(self, path) -> None:
+        with self._lock:
+            self._claimed.add(_norm(path))
+
+
+def begin_reservations(guard: OutputGuard | None = None, owner=None) -> None:
+    """Start tracking the outputs handed out on this thread (engine, per unit).
+    *guard* knows the batch's inputs and the names already handed out; *owner*
+    (the batch's cancel Event) tags helper processes so that cancelling one
+    batch stops only that batch's helpers."""
     _tls.paths = []
+    _tls.backups = {}
+    _tls.dirs = []
+    _tls.guard = guard
+    _tls.owner = owner
+
+
+def end_reservations() -> None:
+    """Stop tracking on this thread (after a commit or a rollback)."""
+    _tls.paths = None
+    _tls.backups = {}
+    _tls.dirs = []
+    _tls.guard = None
+    _tls.owner = None
+
+
+def _tracking() -> bool:
+    return getattr(_tls, "paths", None) is not None
+
+
+def _track(path: Path) -> None:
+    tracked = getattr(_tls, "paths", None)
+    if tracked is not None and path not in tracked:
+        tracked.append(path)
+    guard = getattr(_tls, "guard", None)
+    if guard is not None:
+        guard.claim(path)
+
+
+def _track_dir(d: Path) -> None:
+    dirs = getattr(_tls, "dirs", None)
+    if dirs is not None and _tracking():
+        dirs.append(d)
+
+
+def _force_unlink(path) -> bool:
+    """Delete a file, clearing a read-only flag if that is what stops it."""
+    try:
+        os.unlink(str(path))
+        return True
+    except FileNotFoundError:
+        return True
+    except PermissionError:
+        try:
+            import stat
+            os.chmod(str(path), stat.S_IWRITE | stat.S_IREAD)
+            os.unlink(str(path))
+            return True
+        except OSError:
+            return False
+    except OSError:
+        return False
+
+
+def _backup_name(path: Path) -> Path:
+    cand = path.parent / f".{path.name}{BACKUP_SUFFIX}"
+    i = 1
+    while os.path.lexists(cand):
+        cand = path.parent / f".{path.name}.{i}{BACKUP_SUFFIX}"
+        i += 1
+    return cand
+
+
+def _warn(msg: str, *args) -> None:
+    from mico360.logging_setup import get_logger
+    get_logger("mico360.util").warning(msg, *args)
+
+
+def _restore_backup(path: Path, bak: Path) -> None:
+    try:
+        if os.path.lexists(path):
+            _force_unlink(path)
+        os.replace(str(bak), str(path))
+    except OSError as exc:
+        _warn("couldn't restore %s from %s: %s", path, bak.name, exc)
+
+
+def commit_reservations(outputs=()) -> None:
+    """The unit succeeded: the files it replaced aren't needed any more, so
+    their backups are deleted. A replace target that was never written (still
+    empty and not a reported output) gets its original file back instead."""
+    reported = {_norm(o) for o in (outputs or [])}
+    for path, bak in list((getattr(_tls, "backups", None) or {}).items()):
+        if is_nonempty(path) or _norm(path) in reported:
+            if not _force_unlink(bak):
+                _warn("couldn't remove the backup %s", bak)
+        else:
+            _restore_backup(path, bak)
+    _tls.backups = {}
+    _tls.dirs = []
+    if _tracking():
+        _tls.paths = []
+
+
+def rollback_reservations() -> int:
+    """The unit failed or was cancelled: delete EVERY output it started, whole
+    or partial, put back the files it was about to replace, and remove output
+    subfolders it created if they are now empty. Returns how many files were
+    removed. Safe to call more than once."""
+    removed = 0
+    for p in getattr(_tls, "paths", None) or []:
+        try:
+            if os.path.lexists(p) and not os.path.isdir(p) and _force_unlink(p):
+                removed += 1
+        except OSError:
+            pass
+    for path, bak in list((getattr(_tls, "backups", None) or {}).items()):
+        _restore_backup(path, bak)
+    for d in reversed(getattr(_tls, "dirs", None) or []):
+        try:
+            d.rmdir()                      # only succeeds if it is empty
+        except OSError:
+            pass
+    _tls.backups = {}
+    _tls.dirs = []
+    if _tracking():
+        _tls.paths = []
+    return removed
 
 
 def discard_empty_reservations() -> int:
-    """Delete this thread's reserved placeholders that are still empty. Called
-    when a unit fails or is cancelled. Returns how many were removed."""
+    """Delete this thread's reserved placeholders that are still empty (kept
+    for callers of the older API — the engine uses :func:`rollback_reservations`).
+    Returns how many were removed."""
     removed = 0
+    backups = getattr(_tls, "backups", None) or {}
     for p in getattr(_tls, "paths", None) or []:
         try:
             if p.exists() and p.stat().st_size == 0:
                 p.unlink()
                 removed += 1
+                if p in backups:
+                    _restore_backup(p, backups.pop(p))
         except OSError:
             pass
-    _tls.paths = []
+    for bak in backups.values():
+        _force_unlink(bak)
+    _tls.backups = {}
+    if _tracking():
+        _tls.paths = []
     return removed
 
 
@@ -169,9 +360,7 @@ def _reserve(path: Path) -> bool:
         path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         os.close(fd)
-        tracked = getattr(_tls, "paths", None)
-        if tracked is not None:
-            tracked.append(path)
+        _track(path)
         return True
     except FileExistsError:
         return False
@@ -179,19 +368,54 @@ def _reserve(path: Path) -> bool:
         # Fall back to a non-atomic check if the FS rejects O_EXCL.
         if path.exists():
             return False
+        _track(path)
         return True
+
+
+def _take_over(path: Path) -> bool:
+    """Claim *path* for "Overwrite same-named files" inside a tracked unit:
+    move the file already there aside to a hidden backup (put back if the unit
+    fails, deleted once it succeeds), then reserve the name. False when the
+    name can't be taken (a folder, or a file another program holds open)."""
+    bak = None
+    try:
+        if os.path.lexists(path):
+            if os.path.isdir(path):
+                return False
+            bak = _backup_name(path)
+            os.replace(str(path), str(bak))
+    except OSError:
+        return False
+    if _reserve(path):
+        if bak is not None:
+            _tls.backups[path] = bak
+        return True
+    if bak is not None:
+        _restore_backup(path, bak)
+    return False
 
 
 def unique_path(path: Path, overwrite: bool) -> Path:
     """Return ``path`` or, if it exists and overwrite is off, a ' (n)' variant.
 
     Reserves the chosen name atomically so parallel workers never collide.
+    Inside a batch (see :func:`begin_reservations`) an output never lands on
+    one of the batch's input files or on a name already handed out in the
+    same batch — even with *overwrite* on, such a name gets the ' (n)' variant
+    — and an existing file is only really replaced once its unit succeeds.
     """
-    if overwrite:
-        return path
+    path = Path(path)
     stem, suffix, parent = path.stem, path.suffix, path.parent
+    guard = getattr(_tls, "guard", None)
     with _alloc_lock:
-        if _reserve(path):
+        if overwrite:
+            if not _tracking():
+                return path                # a direct call outside the engine
+            blocked = guard is not None and (guard.is_input(path)
+                                             or guard.is_claimed(path))
+            if not blocked and _take_over(path):
+                return path
+        elif _reserve(path):
             return path
         i = 1
         while True:
@@ -201,12 +425,27 @@ def unique_path(path: Path, overwrite: bool) -> Path:
             i += 1
 
 
+def gil_enabled() -> bool:
+    """False only on a free-threaded ("no-GIL") Python with the GIL off.
+
+    PyMuPDF (fitz) holds the GIL for the whole of each call in the builds we
+    ship, so batch workers and GUI previews can never be inside MuPDF at the
+    same moment. Without the GIL that guarantee is gone — the engine checks
+    this and runs one file at a time instead."""
+    probe = getattr(sys, "_is_gil_enabled", None)
+    try:
+        return True if probe is None else bool(probe())
+    except Exception:
+        return True
+
+
 def unique_dir(base: Path) -> Path:
     """Create and return *base* as a fresh directory, or a ' (n)' variant if it
     already exists — so per-source output subfolders never collide."""
     with _alloc_lock:
         try:
             base.mkdir(parents=True, exist_ok=False)
+            _track_dir(base)
             return base
         except FileExistsError:
             pass
@@ -215,6 +454,7 @@ def unique_dir(base: Path) -> Path:
             cand = base.parent / f"{base.name} ({i})"
             try:
                 cand.mkdir(parents=True, exist_ok=False)
+                _track_dir(cand)
                 return cand
             except FileExistsError:
                 i += 1
@@ -250,7 +490,7 @@ def build_output_path(
                     return cand
                 i += 1
     target = out_dir / f"{src.stem}{name_suffix}{new_suffix}"
-    if not name_suffix and _same_file(target, src):
+    if _same_file(target, src):
         # Never hand back the SOURCE itself as the output: e.g. converting a
         # JPEG to JPEG into its own folder with Overwrite on would silently
         # replace the original with the re-encoded copy.
@@ -260,8 +500,10 @@ def build_output_path(
 
 def _same_file(a, b) -> bool:
     try:
-        return (os.path.normcase(os.path.abspath(str(a)))
-                == os.path.normcase(os.path.abspath(str(b))))
+        if _norm(a) == _norm(b):
+            return True
+        ka = _file_key(a)
+        return ka is not None and ka == _file_key(b)
     except Exception:
         return False
 
@@ -414,15 +656,23 @@ def auto_worker_count(cpu: int | None = None, avail_mem_bytes: int | None = -1,
     return max(1, n)
 
 
-# Helper processes (Ghostscript, LibreOffice…) currently running on behalf of a
-# batch, so Cancel / closing the window can stop them instead of waiting for a
-# multi-minute conversion to finish on its own.
-_children: set = set()
+# Helper processes (Ghostscript, LibreOffice…) currently running, each mapped
+# to the batch that started it (its cancel Event, or None outside a batch), so
+# Cancel stops only that batch's helpers and closing the window stops them all
+# instead of waiting for a multi-minute conversion to finish on its own.
+_children: dict = {}
 _children_lock = threading.Lock()
 
 
-def run_subprocess(cmd: list[str], timeout: int = 600) -> subprocess.CompletedProcess:
-    """Run a child process without flashing a console window on Windows."""
+def run_subprocess(cmd: list[str], timeout: int = 600,
+                   owner=None) -> subprocess.CompletedProcess:
+    """Run a child process without flashing a console window on Windows.
+
+    The process is registered under *owner* — by default the batch running on
+    this thread (see :func:`begin_reservations`) — for
+    :func:`terminate_child_processes`."""
+    if owner is None:
+        owner = getattr(_tls, "owner", None)
     creationflags = 0
     startupinfo = None
     if sys.platform.startswith("win"):
@@ -438,7 +688,15 @@ def run_subprocess(cmd: list[str], timeout: int = 600) -> subprocess.CompletedPr
         startupinfo=startupinfo,
     )
     with _children_lock:
-        _children.add(proc)
+        _children[proc] = owner
+    # Cancelled while this helper was being launched: the cancel sweep may
+    # already have run, so stop it here rather than let it run to the end.
+    is_set = getattr(owner, "is_set", None)
+    if is_set is not None and is_set():
+        try:
+            proc.kill()
+        except OSError:
+            pass
     try:
         try:
             out, err = proc.communicate(timeout=timeout)
@@ -448,15 +706,17 @@ def run_subprocess(cmd: list[str], timeout: int = 600) -> subprocess.CompletedPr
             raise
     finally:
         with _children_lock:
-            _children.discard(proc)
+            _children.pop(proc, None)
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
-def terminate_child_processes() -> int:
-    """Stop every helper process started by :func:`run_subprocess`. Used when
-    a batch is cancelled or the window is closed. Returns how many were hit."""
+def terminate_child_processes(owner=None) -> int:
+    """Stop helper processes started by :func:`run_subprocess`: only those of
+    the batch *owner* (used when one batch is cancelled — other tool pages may
+    be running batches of their own), or every one when *owner* is None (used
+    when the window closes). Returns how many were hit."""
     with _children_lock:
-        procs = list(_children)
+        procs = [p for p, o in _children.items() if owner is None or o is owner]
     n = 0
     for p in procs:
         try:
@@ -469,16 +729,6 @@ def terminate_child_processes() -> int:
 
 
 def discard_reservations() -> int:
-    """Delete EVERY output this thread's unit reserved, whole or partial — for a
-    cancelled unit, whose outputs are never reported (a half-written PDF from a
-    killed Ghostscript must not be left looking like a result)."""
-    removed = 0
-    for p in getattr(_tls, "paths", None) or []:
-        try:
-            if p.exists():
-                p.unlink()
-                removed += 1
-        except OSError:
-            pass
-    _tls.paths = []
-    return removed
+    """Delete EVERY output this thread's unit reserved, whole or partial, and
+    put back any file it was replacing (see :func:`rollback_reservations`)."""
+    return rollback_reservations()

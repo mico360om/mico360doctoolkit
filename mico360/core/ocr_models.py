@@ -141,13 +141,15 @@ def ensure_language(lang_id, report=None, is_cancelled=None) -> dict | None:
             except OSError:
                 pass
         if not (dest.exists() and dest.stat().st_size == lang.model_size):
-            from mico360.core.engines import _download
+            from mico360.core.engines import EngineCancelled, _download
             if report:
                 report(f"First-time setup: downloading the {lang.label} OCR "
                        f"model (~{round(lang.model_size / 1_000_000)} MB, one time)…")
             dest.parent.mkdir(parents=True, exist_ok=True)
             try:
                 _download(lang.model_url, dest, report, is_cancelled)
+            except EngineCancelled:
+                raise          # a cancel is a cancel, not a download failure
             except Exception as exc:  # noqa: BLE001
                 raise ProcessError(
                     f"Couldn't download the {lang.label} OCR model ({exc}). "

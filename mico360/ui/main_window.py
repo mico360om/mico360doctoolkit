@@ -155,7 +155,7 @@ class MainWindow(QMainWindow):
         if w != self.width() or h != self.height():
             self.resize(max(self.minimumWidth(), w), max(self.minimumHeight(), h))
 
-    # --- external open requests (right-click "MICO360 Toolkit" menu) --
+    # --- external open requests (right-click "MICO360 Doc Toolkit" menu) --
     def on_activation(self, payload: str = "") -> None:
         """A second launch pinged us. Always come to the front; if it carried an
         'open tool with file' request (from the Explorer menu), honour it."""
@@ -180,7 +180,7 @@ class MainWindow(QMainWindow):
             return
         tool = req.get("tool")
         if not tool or tool not in self._tool_index:
-            # "Open with MICO360 Toolkit" (no tool): auto-route by file type. If
+            # "Open with MICO360 Doc Toolkit" (no tool): auto-route by file type. If
             # a folder was passed, route by what's actually inside it.
             from pathlib import Path as _P
             from mico360.ui.dashboard_page import route_for
@@ -387,6 +387,10 @@ class MainWindow(QMainWindow):
                 busy.append(page)
         for page in busy:
             page.controller.cancel()
+        # Cancel stops each batch's own helpers; on close stop every helper
+        # process, whoever started it.
+        from mico360.core.util import terminate_child_processes
+        terminate_child_processes()
         for page in busy:
             page.controller.wait_done(3000)
         if busy:
@@ -436,7 +440,9 @@ class MainWindow(QMainWindow):
             from pathlib import Path
             wrap = self._widgets.get(idx)
             page = wrap.widget() if isinstance(wrap, QScrollArea) else wrap
-            if hasattr(page, "add_paths"):
+            if hasattr(page, "import_paths"):     # folders are read off the UI thread
+                page.import_paths([Path(f) for f in files])
+            elif hasattr(page, "add_paths"):
                 page.add_paths([Path(f) for f in files])
 
     # --- toast notifications ------------------------------------------
@@ -570,9 +576,12 @@ class MainWindow(QMainWindow):
         page = cur.widget() if isinstance(cur, QScrollArea) else cur
         if isinstance(page, ToolPage):
             from mico360.ui.file_collector import collect_files_detailed
-            usable, _st = collect_files_detailed(paths, page.tool.accept, limit=1)
-            if usable:
-                page.add_paths([Path(p) for p in paths])
+            # A quick, time-boxed look; if it can't finish, let the page's
+            # background scan sort the folder out rather than freeze here.
+            usable, st = collect_files_detailed(paths, page.tool.accept, limit=1,
+                                                time_budget=2.0)
+            if usable or st.stopped:
+                page.import_paths([Path(p) for p in paths])
                 event.acceptProposedAction()
                 return
         tool = route_for(paths)
