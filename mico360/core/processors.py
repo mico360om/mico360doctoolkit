@@ -4095,11 +4095,29 @@ def _scrub_document(writer, keep_info: set, report: Report) -> list[str]:
         removed.append(f"{authors} comment author name(s)")
     # A fresh file identifier (the old one can link copies of a document).
     try:
-        writer._ID = ArrayObject([ByteStringObject(os.urandom(16)),
-                                  ByteStringObject(os.urandom(16))])
+        _set_file_id(writer, ArrayObject([ByteStringObject(os.urandom(16)),
+                                          ByteStringObject(os.urandom(16))]))
     except Exception:
-        pass
+        log.debug("couldn't set a new file identifier", exc_info=True)
     return removed
+
+
+# pypdf keeps the trailer's /ID in a private attribute that pypdf 7 renamed
+# (_ID → _file_identifiers); setting the old name there silently did nothing.
+_ID_ATTRS = ("_file_identifiers", "_ID")
+
+
+def _file_id(writer):
+    for name in _ID_ATTRS:
+        if hasattr(writer, name):
+            return getattr(writer, name)
+    return None
+
+
+def _set_file_id(writer, value) -> None:
+    names = [n for n in _ID_ATTRS if hasattr(writer, n)] or ["_ID"]
+    for name in names:
+        setattr(writer, name, value)
 
 
 def _strip_private_keys(writer) -> None:
@@ -4140,7 +4158,7 @@ def _drop_unreferenced(writer) -> int:
     from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject
     objs = writer._objects
     keep = [False] * len(objs)
-    stack = [writer._root_object, writer._info, writer._ID,
+    stack = [writer._root_object, getattr(writer, "_info", None), _file_id(writer),
              getattr(writer, "_encrypt_entry", None)]
     while stack:
         o = stack.pop()

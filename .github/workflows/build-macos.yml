@@ -57,7 +57,7 @@ jobs:
           python -m pip install --upgrade pip
           # PyMuPDF 2.0 broke the packaged app (its layout data files were not
           # bundled). Kept here too so a re-run for an older tag stays below 2.
-          python -m pip install -r requirements.txt "PyMuPDF>=1.24.0,<2"
+          python -m pip install -r requirements.txt "PyMuPDF>=1.24.0,<2" "pypdf>=4.2.0,<7"
           python -m pip install pyinstaller
 
       # run_suite.py runs every suite (even after a failure), with a per-suite
