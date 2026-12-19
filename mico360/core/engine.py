@@ -251,7 +251,7 @@ class BatchController(QObject):
     progress = Signal(int, int)                 # done, total
     fine_progress = Signal(float)               # overall percent 0..100 (sub-unit aware)
     log = Signal(str, str)                      # (label, message)
-    finished = Signal(dict)                     # summary
+    finished = Signal(dict)                     # summary; the pool is idle by then
 
     def __init__(self, max_workers: int = 0, parent: QObject | None = None):
         super().__init__(parent)
@@ -343,6 +343,21 @@ class BatchController(QObject):
         self.unit_finished.emit(result)
         self.progress.emit(self._done, self._total)
         if self._done >= self._total:
+            # Every file has reported, but the pool thread that sent the last
+            # report is still finishing: Qt is about to delete that _Worker,
+            # and its signals object with it, on the pool thread. Whoever
+            # listens for `finished` may delete this controller at once (the
+            # tool page does, and so do the tests), and the controller and the
+            # worker's signals object are wired to each other. PySide runs C++
+            # destructors without holding Python's lock, so the two teardowns
+            # could overlap on two threads, and now and then that crashed the
+            # whole app with an access violation right after a batch finished
+            # (seen with lossless Compress PDF). Let the pool wind down first:
+            # no work is left, so this takes milliseconds, and waitForDone lets
+            # the pool thread run Python meanwhile. The bound only keeps the
+            # window from freezing for good if something unforeseen holds a
+            # thread up.
+            self.pool.waitForDone(30_000)
             self._emit_summary()
 
     def _emit_summary(self) -> None:

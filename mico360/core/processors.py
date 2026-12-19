@@ -18,6 +18,9 @@ from typing import Callable
 from mico360.logging_setup import get_logger
 from mico360.core.deps import find_ghostscript
 from mico360.core.engines import ensure_libreoffice
+# Every input PDF is opened with open_pdf, not fitz.open: it repairs large
+# images that MuPDF would otherwise refuse as a "compression bomb".
+from mico360.core.pdf_open import open_pdf, repair_overlong_images
 from mico360.core.util import (
     ProcessError,
     _same_file,
@@ -203,8 +206,6 @@ def _pymupdf_compress(src: Path, out: Path, level: str, opt: dict, report: Repor
     / High choice produce visibly different sizes. Ghostscript (bundled) remains
     the recommended engine for the most aggressive size reduction.
     """
-    import fitz  # PyMuPDF
-
     if level == "custom":
         dpi_target = _clampi(opt.get("dpi", 150), 36, 600, 150)
         quality = _clampi(opt.get("jpeg_quality", 75), 10, 100, 75)
@@ -212,7 +213,7 @@ def _pymupdf_compress(src: Path, out: Path, level: str, opt: dict, report: Repor
         dpi_target = _FALLBACK_DPI.get(level, _FALLBACK_DPI["medium"])
         quality = _FALLBACK_QUALITY.get(level, _FALLBACK_QUALITY["medium"])
 
-    doc = fitz.open(src)
+    doc = open_pdf(src)
     _progress_frac(report, 0.05)
     try:
         # PyMuPDF >= 1.24 can downsample/recompress images in place. Only images
@@ -272,12 +273,10 @@ def verify_pdf_integrity(src_path, out_path, mode: str = "strict", report=None,
     prog_span]`` so a long verification of a big file keeps the bar moving.
     """
     import hashlib
-
-    import fitz
     strict = mode == "strict"
     diffs: list[str] = []
-    a = fitz.open(str(src_path))
-    b = fitz.open(str(out_path))
+    a = open_pdf(src_path)
+    b = open_pdf(out_path)
     try:
         n = a.page_count
         if n != b.page_count:
@@ -336,11 +335,9 @@ def _pdf_compress_lossless(src: Path, out: Path, before: int, report: Report) ->
     The result is verified to be content-identical to the original; if it isn't
     (or if it wouldn't be smaller), the original is kept verbatim."""
     import shutil
-
-    import fitz
     report("Lossless compression — preserving 100% of content…")
     _progress_frac(report, 0.05)
-    doc = fitz.open(str(src))
+    doc = open_pdf(src)
     try:
         doc.set_metadata(dict(doc.metadata))   # keep all metadata exactly
         doc.save(str(out), garbage=4, deflate=True, deflate_images=False,
@@ -394,15 +391,13 @@ def _pdf_compress_to_target(src: Path, out: Path, target_bytes: int,
     still <= target, so quality is maximised without exceeding the size limit.
     All other settings are chosen automatically.
     """
-    import fitz
-
     report(f"Targeting <= {human_size(target_bytes)} (auto-selecting settings)…")
 
     def produce(scale: int | None) -> int:
         # scale None = lossless rebuild (highest quality, no image re-encoding).
         # scale 0..100: higher = higher dpi/quality = larger file.
         _check_cancel(report)             # each probe is a full rewrite
-        doc = fitz.open(src)
+        doc = open_pdf(src)
         try:
             if scale is not None and hasattr(doc, "rewrite_images"):
                 dpi = int(40 + scale / 100 * (250 - 40))
@@ -1140,7 +1135,7 @@ def pdf_watermark(src: Path, out_dir: Path, opt: dict, report: Report) -> list[P
     color = _WM_COLORS.get(opt.get("color", "gray"), (0.5, 0.5, 0.5))
 
     try:
-        doc = fitz.open(str(src))
+        doc = open_pdf(src)
     except Exception as exc:
         raise ProcessError(f"Couldn't open '{src.name}' ({exc}).")
     try:
@@ -1203,7 +1198,7 @@ def _pdf_watermark_image(src: Path, out_dir: Path, opt: dict, report: Report,
     try:
         logo.save(tmp, "PNG")
         try:
-            doc = fitz.open(str(src))
+            doc = open_pdf(src)
         except Exception as exc:
             raise ProcessError(f"Couldn't open '{src.name}' ({exc}).")
         try:
@@ -1245,8 +1240,7 @@ def pdf_to_word(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pat
     image_pages: list[int] = []
     npages = 0
     if bool(opt.get("ocr", False)):
-        import fitz
-        doc = fitz.open(src)
+        doc = open_pdf(src)
         try:
             npages = doc.page_count
             image_pages = [i for i, p in enumerate(doc) if not _page_has_text(p)]
@@ -1263,6 +1257,9 @@ def pdf_to_word(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pat
     report("Converting layout to Word…")
     cv = Converter(str(src))
     try:
+        # pdf2docx opens the PDF itself: give its document the same repair
+        # open_pdf does, or a large plot image fails the whole conversion.
+        repair_overlong_images(cv.fitz_doc)
         cv.convert(str(out), start=0, end=None)
     finally:
         cv.close()
@@ -1355,12 +1352,11 @@ def _docx_add_ocr_text(out: Path, page_lines: dict, npages: int, rtl: bool,
 def _ocr_pdf_to_docx(src: Path, out: Path, report: Report,
                      lang: str = "latin") -> None:
     """OCR every page of a scanned PDF into an editable .docx (python-docx)."""
-    import fitz
     import docx
 
     _make_ocr_engine(lang, report)
     rtl = _ocr_lang_is_rtl(lang)
-    pdf = fitz.open(src)
+    pdf = open_pdf(src)
     try:
         npages = pdf.page_count
     finally:
@@ -1985,8 +1981,28 @@ def _render_page_image(page, dpi: int = _OCR_DPI):
     return img, dpi
 
 
+_OCR_MAX_ASPECT = 50   # RapidOCR scales the long side to 2000 px and rounds to
+                       # 32-px steps: past ~125:1 the short side becomes 0 and
+                       # it raises. Pad very thin images to at most this ratio.
+
+
+def _pad_thin_image(img):
+    """Pad a very thin strip with white on the bottom / right so RapidOCR can
+    resize it. Text coordinates are unchanged (the content stays top-left)."""
+    import numpy as np
+
+    h, w = img.shape[:2]
+    need = -(-max(h, w) // _OCR_MAX_ASPECT)        # ceil(long side / ratio)
+    if min(h, w) >= need:
+        return img
+    pad = ((0, need - h), (0, 0)) if h < w else ((0, 0), (0, need - w))
+    pad += ((0, 0),) * (img.ndim - 2)
+    return np.pad(img, pad, mode="constant", constant_values=255)
+
+
 def _run_ocr_engine(engine, img):
     """Invoke the OCR engine, tolerating older RapidOCR builds without use_cls."""
+    img = _pad_thin_image(img)
     try:
         result, _ = engine(img, use_cls=True)
     except TypeError:                        # older RapidOCR without the kwarg
@@ -2124,8 +2140,6 @@ def _ocr_pages_concurrent(src: Path, indices: list[int],
     import concurrent.futures
     import os
 
-    import fitz
-
     engine = _make_ocr_engine(lang, report)
     if not indices:
         return {}
@@ -2145,7 +2159,7 @@ def _ocr_pages_concurrent(src: Path, indices: list[int],
         workers = max(1, min(workers, int(avail // _OCR_BYTES_PER_WORKER)))
 
     def _serial(todo: list[int], out: dict) -> dict:
-        doc = fitz.open(str(src))
+        doc = open_pdf(src)
         try:
             for i in todo:
                 _check_cancel(report)
@@ -2160,7 +2174,7 @@ def _ocr_pages_concurrent(src: Path, indices: list[int],
 
     results: dict[int, list] = {}
     chunk = workers * 2
-    doc = fitz.open(str(src))
+    doc = open_pdf(src)
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
             done = 0
@@ -2331,7 +2345,7 @@ def pdf_to_pptx(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pat
     ocr_engine = None
     out = build_output_path(src, out_dir, ".pptx", overwrite=opt.get("overwrite", False),
                             numbered=opt.get("same_as_source", False))
-    doc = fitz.open(src)
+    doc = open_pdf(src)
     prs = Presentation()
     blank = prs.slide_layouts[6]
     EMU_PER_PT = 12700  # 914400 EMU per inch / 72 pt per inch
@@ -2991,8 +3005,6 @@ def _word_to_pdf_python(src: Path, final: Path, report: Report,
 # PDF → Image  (per-file → one image per page)
 # =========================================================================
 def pdf_to_image(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Path]:
-    import fitz
-
     _require_readable_pdf(src)
     fmt = opt.get("format", "png").lower()
     dpi = _clampi(opt.get("dpi", 150), 72, 600, 150)
@@ -3000,7 +3012,7 @@ def pdf_to_image(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pa
     ext = {"jpg": ".jpg", "jpeg": ".jpg", "png": ".png", "webp": ".webp",
            "tiff": ".tiff", "bmp": ".bmp"}.get(fmt, ".png")
     dest = unique_dir(out_dir / src.stem)
-    doc = fitz.open(src)
+    doc = open_pdf(src)
     outputs: list[Path] = []
     try:
         for i, page in enumerate(doc):
@@ -3164,7 +3176,8 @@ def image_to_svg(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pa
     try:
         import vtracer
     except Exception:
-        report("Vector tracer unavailable — embedding the image inside the SVG instead.")
+        _report_warning(report, "The vector tracer is unavailable, so the image was "
+                                "embedded inside the SVG instead of traced.")
         _image_to_svg_embed(src, out)
         report(f"Image → SVG (embedded) → {out.name}")
         return [out]
@@ -3190,9 +3203,13 @@ def image_to_svg(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pa
                 im.convert("RGBA").save(str(work), "PNG")
         # IMPORTANT: pass NO keyword args — on this build the kwarg path crashes
         # the native tracer. The defaults are full-colour smooth (spline) tracing.
-        vtracer.convert_image_to_svg_py(str(work), str(out))
+        # vtracer 1.0 renamed convert_image_to_svg_py to convert_file.
+        convert = (getattr(vtracer, "convert_image_to_svg_py", None)
+                   or vtracer.convert_file)
+        convert(str(work), str(out))
     except Exception as exc:
-        report(f"Tracing failed ({exc}) — embedding the image instead.")
+        _report_warning(report, f"Tracing failed ({exc}), so the image was embedded "
+                                "inside the SVG instead.")
         _image_to_svg_embed(src, out)
         report(f"Image → SVG (embedded) → {out.name}")
         return [out]
@@ -3830,7 +3847,7 @@ def pdf_page_numbers(src: Path, out_dir: Path, opt: dict, report: Report) -> lis
     start = _clampi(opt.get("start", 1), 1, 1000000, 1)
     margin = 28
     try:
-        doc = fitz.open(str(src))
+        doc = open_pdf(src)
     except Exception as exc:
         raise ProcessError(f"Couldn't open '{src.name}' ({exc}).")
     try:
@@ -3882,7 +3899,7 @@ def pdf_sign(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Path]:
     which = opt.get("page", "last")  # last | first | all
     margin = 24
     try:
-        doc = fitz.open(str(src))
+        doc = open_pdf(src)
     except Exception as exc:
         raise ProcessError(f"Couldn't open '{src.name}' ({exc}).")
     try:
@@ -4612,7 +4629,7 @@ def _pdf_ocr_run(src: Path, orig: Path, out_dir: Path, opt: dict,
     report(f"OCR engine ready on {ocr_active_provider()}.")
     dpi = _ocr_dpi_from_opt(opt)
     try:
-        doc = fitz.open(str(src))
+        doc = open_pdf(src)
     except Exception as exc:
         raise ProcessError(f"Couldn't open '{src.name}' ({exc}).")
     try:
@@ -5328,9 +5345,8 @@ def _pdf_to_markdown(src: Path, report: Report) -> str:
     """PDF → Markdown: page text as paragraphs, with detected tables rendered as
     Markdown tables. Image-only (scanned) pages are flagged so the user knows to
     OCR them first."""
-    import fitz
     parts: list[str] = [f"# {src.stem}"]
-    doc = fitz.open(str(src))
+    doc = open_pdf(src)
     try:
         multi = doc.page_count > 1
         for i in range(doc.page_count):

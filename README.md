@@ -155,12 +155,16 @@ for the SVG tools).
 ## Run from source
 
 ```powershell
-# Python 3.10+ (tested on 3.14)
+# Python 3.12+ (tested on 3.12 and 3.14)
 py -3 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+pip install -r requirements.txt -c constraints.txt
 python run.py
 ```
+
+`constraints.txt` pins every library to the exact versions the test suite
+passed with, so a new library release can't change the app by surprise. The
+build scripts and the macOS CI install with it too; it explains how to update it.
 
 > **Tip:** if your project folder is inside OneDrive/Dropbox, create the venv
 > *outside* the synced folder to avoid file-lock errors during install.
@@ -249,6 +253,7 @@ mico360/
 ├── core/
 │   ├── tools.py        # declarative registry of every tool + its options
 │   ├── processors.py   # the actual compress/convert/merge/split/OCR logic
+│   ├── pdf_open.py     # opens input PDFs, repairing images MuPDF would refuse
 │   ├── engine.py       # QThreadPool batch controller (multi-threaded)
 │   ├── engines.py      # on-demand LibreOffice download
 │   ├── ocr_models.py   # on-demand OCR language packs (pinned + verified)
@@ -321,7 +326,7 @@ python tests\bugfix_2026_09_test.py      # regressions for every fix in build\BU
 ```
 
 ## Compatibility
-Windows 10 / 11, 64-bit, and macOS on Apple Silicon (M1 or later). Python 3.10+
+Windows 10 / 11, 64-bit, and macOS on Apple Silicon (M1 or later). Python 3.12+
 to run from source. The Explorer menu, GPU OCR and DPAPI key encryption are
 Windows-only.
 

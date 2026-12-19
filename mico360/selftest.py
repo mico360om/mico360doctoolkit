@@ -238,7 +238,6 @@ def run(report_path: str) -> int:
         ("Convert Image (PNG → WEBP)", "image_convert", S("png"), {"format": "webp"}),
         ("Watermark Image", "image_watermark", S("jpg"), {"wm_type": "text", "text": "MICO360"}),
         ("SVG → Image", "svg_to_image", S("svg"), {"format": "png"}),
-        ("Image → SVG (trace)", "image_to_svg", S("png"), {"mode": "trace"}),
         ("Edit File Properties", "file_properties", S("pdf"), {"date_modified": "2026-01-02 10:30"}),
     ]
     if S("heic"):
@@ -256,6 +255,16 @@ def run(report_path: str) -> int:
         return ", ".join(p.name for p in _run_tool(
             "pdf_protect", prot, out / "unlock", {"operation": "unlock", "password": "pw123"}))
     check("Unlock PDF", _unlock)
+
+    def _trace():
+        """Real vector paths, not the embedded-image fallback (which a renamed
+        vtracer function once turned on without anything failing)."""
+        o = _run_tool("image_to_svg", S("png"), out / "image_svg", {"mode": "trace"})[0]
+        svg = o.read_text(encoding="utf-8")
+        if "<path" not in svg or "data:image" in svg:
+            raise AssertionError("the image was embedded, not traced to vector paths")
+        return o.name
+    check("Image → SVG (trace)", _trace)
 
     def _ocr():
         import fitz

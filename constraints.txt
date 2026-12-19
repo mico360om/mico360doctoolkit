@@ -1,0 +1,77 @@
+# Exact library versions for builds, CI and development.
+#
+# requirements.txt says what the app needs; this file says WHICH versions get
+# installed, so a new release of a library can't change a build by surprise
+# (PyMuPDF 2, pypdf 7, OpenCV 5 and vtracer 1.0 each broke one). These are the
+# versions the whole test suite (tests\run_suite.py) passed with.
+#
+# Install:  pip install -r requirements.txt -c constraints.txt
+#
+# To update: in a fresh venv run
+#     pip install -U -r requirements.txt pyinstaller
+#     python tests\run_suite.py
+# and when every suite passes, replace the pins below with `pip freeze`
+# (keep the onnxruntime-directml line: build.ps1 swaps it in on Windows, so
+# check that it imports and that OCR still passes with it).
+#
+# Platform-only packages (pywin32 on Windows) are pinned too; a constraint
+# never installs anything on its own, so the macOS build simply skips them.
+# These pins need Python 3.12 or newer (numpy 2.5).
+
+# --- direct dependencies (requirements.txt) ---
+PySide6==6.12.1
+pymupdf==1.28.2
+pypdf==6.21.4
+pdf2docx==0.5.13
+python-pptx==1.0.2
+pillow==13.0.0
+pillow_heif==1.9.0
+img2pdf==0.6.3
+cryptography==51.0.1
+pdfplumber==0.11.11
+openpyxl==3.1.5
+vtracer==1.0.0
+python-docx==1.2.0
+reportlab==5.1.3
+pywin32==312
+# rapidocr-onnxruntime stopped supporting Python 3.13+ after 1.2.3, so a
+# Python 3.14 build gets 1.2.3 and a 3.12 build (macOS CI) gets 1.4.4.
+rapidocr-onnxruntime==1.4.4; python_version < "3.13"
+rapidocr-onnxruntime==1.2.3; python_version >= "3.13"
+
+# --- build tools and the Windows GPU OCR runtime (build\build.ps1) ---
+pyinstaller==6.22.3
+onnxruntime-directml==1.24.4
+
+# --- everything they pull in ---
+cffi==2.1.1
+charset-normalizer==3.5.3
+colorama==0.4.6
+et_xmlfile==2.0.0
+fire==0.7.1
+flatbuffers==26.12.11
+fonttools==4.69.1
+lxml==6.2.1
+numpy==2.5.5
+onnxruntime==1.32.0
+opencv-python==5.1.0.95
+opencv-python-headless==5.1.0.95
+packaging==26.4
+pdfminer.six==20260107
+pikepdf==10.18.4
+protobuf==7.37.0
+pyclipper==1.4.0
+pycparser==3.12
+pypdfium2==5.15.2
+PySide6_Addons==6.12.1
+PySide6_Essentials==6.12.1
+PySide6_Pdf==6.12.1.140
+PySide6_WebEngine==6.12.1.140
+PyYAML==6.0.5
+shapely==2.2.0
+shiboken6==6.12.1
+six==1.17.0
+termcolor==3.4.0
+tqdm==4.70.2
+typing_extensions==4.16.0
+xlsxwriter==3.3.6

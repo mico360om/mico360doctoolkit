@@ -213,8 +213,8 @@ def _from_pptx(p: Path) -> str:
 def _from_pdf(p: Path, max_chars: int) -> str:
     """The first pages carry the identity of a document; the last page often
     has the signature block or copyright line."""
-    import fitz
-    doc = fitz.open(str(p))
+    from mico360.core.pdf_open import open_pdf
+    doc = open_pdf(p)                # repairs what MuPDF would refuse
     try:
         parts = []
         total = 0
@@ -255,8 +255,8 @@ def pdf_headings(path: Path) -> list[str]:
     almost always the title, unless a letterhead (the company name) is bigger.
     Empty when nothing stands out from the body text."""
     try:
-        import fitz
-        doc = fitz.open(str(path))
+        from mico360.core.pdf_open import open_pdf
+        doc = open_pdf(path)         # repairs what MuPDF would refuse
         try:
             if doc.page_count == 0:
                 return []

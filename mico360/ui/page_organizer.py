@@ -57,10 +57,10 @@ def render_page_thumbs(path: Path, width: int = THUMB_W,
                        max_pages: int | None = None) -> list[QPixmap]:
     """Render pages of ``path`` to upright QPixmaps (index = page order), up to
     ``max_pages``. Returns [] if the file can't be opened."""
-    import fitz
+    from mico360.core.pdf_open import open_pdf
     pixmaps: list[QPixmap] = []
     try:
-        doc = fitz.open(str(path))
+        doc = open_pdf(path)        # repairs what MuPDF would refuse
     except Exception as exc:            # noqa: BLE001
         log.debug("page thumbs: cannot open %s: %s", path, exc)
         return []
@@ -99,8 +99,8 @@ class PageOrganizerDialog(QDialog):
         self._doc = None
         self._n = 0
         try:
-            import fitz
-            self._doc = fitz.open(str(self.path))
+            from mico360.core.pdf_open import open_pdf
+            self._doc = open_pdf(self.path)   # repairs what MuPDF would refuse
             self._n = self._doc.page_count
         except Exception as exc:            # noqa: BLE001
             log.debug("page organizer: cannot open %s: %s", self.path, exc)

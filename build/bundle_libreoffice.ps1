@@ -31,7 +31,7 @@ if (-not (Test-Path $Py)) {
     Write-Host "Creating build venv at $Venv" -ForegroundColor Cyan
     py -3 -m venv $Venv
     & $Py -m pip install --upgrade pip
-    & $Py -m pip install -r requirements.txt pyinstaller
+    & $Py -m pip install -r requirements.txt pyinstaller -c constraints.txt
 }
 
 $vendorLO = Join-Path $Root "vendor\libreoffice"

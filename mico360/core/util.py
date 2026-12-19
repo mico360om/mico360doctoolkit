@@ -109,6 +109,14 @@ def explain_failure(exc: BaseException, sources=()) -> str:
                 "Close other apps, or try a lower quality setting.")
     if "decompressionbomb" in text:
         return f"{subject} has too many pixels to process safely."
+    # MuPDF's "compression bomb detected": a stream unpacks to far more data
+    # than expected. The usual harmless cause is repaired on opening (see
+    # core/pdf_open.py); this is for any other kind.
+    if "compression bomb" in text:
+        return (f"{subject} contains an image or page data that unpacks to an "
+                "unusually large size, so the PDF engine refused to read it. "
+                "Save or print it to a new PDF from the program that made it, "
+                "then try again.")
     if "password" in text or "encrypted" in text:
         return (f"{subject} is password-protected. Remove the password first "
                 "(Protect PDF → Remove the password), then try again.")

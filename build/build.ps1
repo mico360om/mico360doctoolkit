@@ -35,9 +35,10 @@ if (-not (Test-Path $Py)) {
 Write-Host "Installing dependencies..." -ForegroundColor Cyan
 & $Py -m pip install --upgrade pip
 if ($LASTEXITCODE -ne 0) { throw "pip self-upgrade failed (exit $LASTEXITCODE)" }
-& $Py -m pip install -r requirements.txt
+# constraints.txt pins every library to the versions the test suite passed with.
+& $Py -m pip install -r requirements.txt -c constraints.txt
 if ($LASTEXITCODE -ne 0) { throw "pip install -r requirements.txt failed (exit $LASTEXITCODE)" }
-& $Py -m pip install pyinstaller
+& $Py -m pip install pyinstaller -c constraints.txt
 if ($LASTEXITCODE -ne 0) { throw "pip install pyinstaller failed (exit $LASTEXITCODE)" }
 
 # GPU OCR: swap the CPU onnxruntime that rapidocr pulled for the DirectML build,
@@ -54,7 +55,7 @@ try {
 } finally {
     $ErrorActionPreference = $prevEap
 }
-& $Py -m pip install "onnxruntime-directml>=1.17"
+& $Py -m pip install "onnxruntime-directml>=1.17" -c constraints.txt
 if ($LASTEXITCODE -ne 0) { throw "pip install onnxruntime-directml failed (exit $LASTEXITCODE)" }
 & $Py -c "import onnxruntime as o; print('  onnxruntime providers:', o.get_available_providers())"
 if ($LASTEXITCODE -ne 0) { throw "onnxruntime import check failed (exit $LASTEXITCODE)" }

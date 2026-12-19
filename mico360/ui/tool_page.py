@@ -615,7 +615,9 @@ class ToolPage(QWidget):
         try:
             if ext in (".pdf", ".svg"):
                 import fitz
-                doc = fitz.open(str(path))
+
+                from mico360.core.pdf_open import open_pdf
+                doc = open_pdf(path)        # repairs what MuPDF would refuse
                 try:
                     if doc.page_count:
                         page = doc[0]
