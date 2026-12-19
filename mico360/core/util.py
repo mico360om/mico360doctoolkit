@@ -360,8 +360,85 @@ def _restore_backup(path: Path, bak: Path) -> None:
         if os.path.lexists(path):
             _force_unlink(path)
         os.replace(str(bak), str(path))
+        _journal_update(remove=bak)
     except OSError as exc:
         _warn("couldn't restore %s from %s: %s", path, bak.name, exc)
+
+
+# A hard kill or a native crash in the middle of a unit skips its rollback: the
+# file it was replacing then sits only in its hidden backup, with a 0-byte or
+# half-written file under its name. The backups in flight are listed in a small
+# journal beside the settings file, and the next start puts them back.
+_JOURNAL_NAME = "pending-backups.json"
+_journal_lock = threading.RLock()
+
+
+def _journal_file() -> Path | None:
+    try:
+        from mico360.config import settings
+        return Path(settings.file_path()).with_name(_JOURNAL_NAME)
+    except Exception:
+        return None
+
+
+def _journal_read(jf: Path) -> list:
+    import json
+    try:
+        entries = json.loads(jf.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [e for e in entries if isinstance(e, dict)] if isinstance(entries, list) else []
+
+
+def _journal_write(jf: Path, entries: list) -> None:
+    import json
+    try:
+        if entries:
+            tmp = jf.with_name(jf.name + ".tmp")
+            tmp.write_text(json.dumps(entries), encoding="utf-8")
+            os.replace(str(tmp), str(jf))
+        elif os.path.lexists(jf):
+            os.unlink(str(jf))
+    except OSError as exc:
+        _warn("couldn't update %s: %s", jf, exc)
+
+
+def _journal_update(add=None, remove=None) -> None:
+    """Record a backup about to be made (``add`` = (path, backup)), or forget
+    one that was put back or is no longer needed (``remove`` = backup)."""
+    jf = _journal_file()
+    if jf is None:
+        return
+    with _journal_lock:
+        entries = _journal_read(jf)
+        if remove is not None:
+            entries = [e for e in entries if e.get("bak") != str(remove)]
+        if add is not None:
+            entries.append({"path": str(add[0]), "bak": str(add[1])})
+        _journal_write(jf, entries)
+
+
+def recover_interrupted_backups() -> int:
+    """Put back the files an interrupted run (the app killed, or crashed, while
+    a unit was replacing them) left only in their hidden backup. Call once at
+    start-up, before any batch runs. Returns how many were put back."""
+    jf = _journal_file()
+    if jf is None or not os.path.lexists(jf):
+        return 0
+    restored = 0
+    with _journal_lock:
+        for e in _journal_read(jf):
+            path, bak = Path(str(e.get("path", ""))), Path(str(e.get("bak", "")))
+            if not e.get("bak") or not os.path.lexists(bak):
+                continue
+            _restore_backup(path, bak)
+            if not os.path.lexists(bak):
+                restored += 1
+                _warn("put back %s, which an interrupted run had been replacing", path)
+        # Keep only what couldn't be put back (a drive that isn't there now…).
+        _journal_write(jf, [e for e in _journal_read(jf)
+                            if e.get("bak") and os.path.lexists(str(e["bak"]))])
+    return restored
 
 
 def commit_reservations(outputs=()) -> None:
@@ -373,6 +450,8 @@ def commit_reservations(outputs=()) -> None:
         if is_nonempty(path) or _norm(path) in reported:
             if not _force_unlink(bak):
                 _warn("couldn't remove the backup %s", bak)
+            # Forget it either way: the new file is the one to keep now.
+            _journal_update(remove=bak)
         else:
             _restore_backup(path, bak)
     _tls.backups = {}
@@ -424,6 +503,7 @@ def discard_empty_reservations() -> int:
             pass
     for bak in backups.values():
         _force_unlink(bak)
+        _journal_update(remove=bak)
     _tls.backups = {}
     if _tracking():
         _tls.paths = []
@@ -468,8 +548,12 @@ def _take_over(path: Path) -> bool:
             if os.path.isdir(path):
                 return False
             bak = _backup_name(path)
+            # Journal first: a crash right after the move must still find it.
+            _journal_update(add=(path, bak))
             os.replace(str(path), str(bak))
     except OSError:
+        if bak is not None:
+            _journal_update(remove=bak)
         return False
     if _reserve(path):
         if bak is not None:
