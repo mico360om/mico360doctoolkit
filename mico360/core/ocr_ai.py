@@ -187,6 +187,11 @@ def _words_resemble(orig: str, fixed: str) -> bool:
             if re.search(r"\w", old + new):
                 return False
             continue
+        # A name, code or unit may only change by a pure look-alike fix
+        # ("Cornpany" -> "Company", "AB-12OO" -> "AB-1200"), never to another
+        # spelling ("Khalid" -> "Khaled", "ACME" -> "ACNE", "50 mg" -> "50 g").
+        if _protected(a, i1, i2) and _lookalike(old) != _lookalike(new):
+            return False
         so, sn = _shape(old), _shape(new)
         sm = difflib.SequenceMatcher(None, so, sn, autojunk=False)
         if sm.ratio() < 0.6:
@@ -212,6 +217,42 @@ def _shape(word: str) -> str:
     for a, b in _SHAPES:
         w = w.replace(a, b)
     return w
+
+
+def _lookalike(word: str) -> str:
+    """:func:`_shape`, also evening out i / l ("TOTAI" is "TOTAL") and S / $
+    ("S100" is "$100"): two words with the same look-alike form differ only by
+    what OCR misreads."""
+    return _shape(word).replace("i", "l").replace("$", "s")
+
+
+_TOKEN_PUNCT = ".,;:!?()[]{}\"'«»“”‘’"
+
+
+def _protected(tokens: list[str], i1: int, i2: int) -> bool:
+    """Is any of ``tokens[i1:i2]`` a word an AI must not respell: a capitalised
+    word inside a sentence or a run of capitalised words (a name: "Khalid
+    Rashid", "Smyth Holdings"), an all-caps word (ACME, a code), a word that
+    mixes letters and digits (AB-1200-X, 50mg), or a short word right after a
+    number (a unit: "50 mg")."""
+    for idx in range(i1, i2):
+        core = tokens[idx].strip(_TOKEN_PUNCT)
+        letters = [c for c in core if c.isalpha()]
+        if not letters:
+            continue
+        if any(c.isdigit() for c in core):
+            return True
+        if len(letters) >= 2 and all(c.isupper() for c in letters):
+            return True
+        prev = tokens[idx - 1] if idx > 0 else ""
+        if len(letters) <= 4 and prev.strip(_TOKEN_PUNCT)[-1:].isdigit():
+            return True
+        if core[:1].isupper():
+            starts_sentence = idx == 0 or prev.endswith((".", "!", "?"))
+            nxt = tokens[idx + 1].strip(_TOKEN_PUNCT) if idx + 1 < len(tokens) else ""
+            if not starts_sentence or nxt[:1].isupper():
+                return True
+    return False
 
 
 def is_safe_correction(orig: str, fixed: str) -> bool:

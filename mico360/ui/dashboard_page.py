@@ -124,6 +124,7 @@ class DashboardPage(QWidget):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.setAcceptDrops(True)
+        self._cols = 4                      # tiles per row; follows the width
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -212,16 +213,50 @@ class DashboardPage(QWidget):
         card.add(section_label("Quick actions"))
         grid = QGridLayout()
         grid.setSpacing(10)
-        for i, tid in enumerate(QUICK_ACTIONS):
+        tiles = []
+        for tid in QUICK_ACTIONS:
             if tid not in TOOLS_BY_ID:
                 continue
             tile = Tile(tid)
             tile.clicked.connect(lambda _=False, t=tid: self.openTool.emit(t))
-            grid.addWidget(tile, i // 4, i % 4)
+            tiles.append(tile)
+        self._quick_grid = (grid, tiles)
+        self._place(grid, tiles)
         holder = QWidget()
         holder.setLayout(grid)
         card.add(holder)
         return card
+
+    # Tiles per row: 4 on a wide window, fewer as it narrows, so a tile never
+    # gets so thin that its name and description are cut off.
+    _TILE_MIN_W = 220
+
+    def _columns_for(self, width: int) -> int:
+        return max(1, min(4, (width - 46) // self._TILE_MIN_W))
+
+    def _place(self, grid: QGridLayout, widgets: list, cols: int | None = None) -> None:
+        cols = cols or self._cols
+        for w in widgets:
+            grid.removeWidget(w)
+        for c in range(grid.columnCount()):
+            grid.setColumnStretch(c, 0)
+        for i, w in enumerate(widgets):
+            grid.addWidget(w, i // cols, i % cols)
+        for c in range(min(cols, len(widgets))):   # equal columns, as before
+            grid.setColumnStretch(c, 1)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().resizeEvent(event)
+        cols = self._columns_for(self.width())
+        if cols != self._cols:
+            self._cols = cols
+            self._place(*self._quick_grid)
+            fav = getattr(self, "_fav_grid", None)
+            if fav is not None:
+                try:
+                    self._place(*fav)
+                except RuntimeError:          # favourites rebuilt meanwhile
+                    pass
 
     def _fill_card(self, card: Card, title: str) -> QVBoxLayout:
         # Clear and re-add a section label; return the card's layout for content.
@@ -242,6 +277,7 @@ class DashboardPage(QWidget):
     def _build_favorites(self) -> None:
         self._fill_card(self._fav_card, "Favourite tools")
         favs = [t for t in settings.favorite_tools if t in TOOLS_BY_ID]
+        self._fav_grid = None
         if not favs:
             hint = QLabel("No favourites yet — open a tool and click the star button to pin it.")
             hint.setObjectName("Hint")
@@ -249,7 +285,8 @@ class DashboardPage(QWidget):
             return
         grid = QGridLayout()
         grid.setSpacing(10)
-        for i, tid in enumerate(favs):
+        rows = []
+        for tid in favs:
             row = QWidget()
             h = QHBoxLayout(row)
             h.setContentsMargins(0, 0, 0, 0)
@@ -257,7 +294,9 @@ class DashboardPage(QWidget):
             tile = Tile(tid, compact=True)
             tile.clicked.connect(lambda _=False, t=tid: self.openTool.emit(t))
             h.addWidget(tile, 1)
-            grid.addWidget(row, i // 4, i % 4)
+            rows.append(row)
+        self._fav_grid = (grid, rows)
+        self._place(grid, rows)
         holder = QWidget()
         holder.setLayout(grid)
         self._fav_card.add(holder)

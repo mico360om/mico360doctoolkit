@@ -28,7 +28,7 @@ from mico360.config import settings
 from mico360.core.deps import find_ghostscript, find_libreoffice
 from mico360.paths import logs_dir
 from mico360.theme import palette
-from mico360.ui.widgets import Card, section_label, tip
+from mico360.ui.widgets import Card, PathField, section_label, tip
 
 
 def _connect_finish_on_gui(parent, thread, worker, fn) -> None:
@@ -768,8 +768,7 @@ class SettingsPage(QWidget):
 
         row = QHBoxLayout()
         row.addWidget(QLabel("Default output folder"))
-        self.out_edit = QLineEdit(settings.output_dir)
-        self.out_edit.setReadOnly(True)
+        self.out_edit = PathField(settings.output_dir)
         self.out_edit.setAccessibleName("Default output folder")
         self.out_edit.setToolTip(settings.output_dir)   # dynamic: the full path
         btn = QPushButton("Change…"); btn.setObjectName("Ghost")

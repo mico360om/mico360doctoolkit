@@ -7,17 +7,22 @@ from __future__ import annotations
 
 from PySide6.QtCore import QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
-    QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QPainter)
+    QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QPainter, QPalette)
 from PySide6.QtWidgets import (
     QBoxLayout,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QPushButton,
     QSizePolicy,
     QStyle,
     QStyledItemDelegate,
+    QStyleOptionComboBox,
+    QStyleOptionFrame,
+    QStylePainter,
     QVBoxLayout,
     QWidget,
 )
@@ -157,6 +162,51 @@ def tip(widget, text: str) -> None:
     import html
     widget.setToolTip(f"<qt>{html.escape(text)}</qt>")   # <qt> => word-wrapped
     widget.setAccessibleDescription(text)
+
+
+class ElidingComboBox(QComboBox):
+    """A combo box that ends a caption too long for it with "…" instead of
+    cutting it off mid-word ("Lossless — no quality loss, v"). The drop-down
+    list still shows every caption in full."""
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        painter = QStylePainter(self)
+        opt = QStyleOptionComboBox()
+        self.initStyleOption(opt)
+        painter.drawComplexControl(QStyle.CC_ComboBox, opt)
+        field = self.style().subControlRect(QStyle.CC_ComboBox, opt,
+                                            QStyle.SC_ComboBoxEditField, self)
+        if field.width() > 0:
+            opt.currentText = painter.fontMetrics().elidedText(
+                opt.currentText, Qt.ElideRight, field.width())
+        painter.drawControl(QStyle.CE_ComboBoxLabel, opt)
+
+
+class PathField(QLineEdit):
+    """Read-only folder field. A path too long for the box is shown with its
+    middle shortened ("C:\\Users\\Ana\\…\\Reports\\2026") so both the drive and
+    the folder name stay visible; text() and the tooltip keep the full path."""
+
+    def __init__(self, text: str = "", parent: QWidget | None = None):
+        super().__init__(text, parent)
+        self.setReadOnly(True)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        opt = QStyleOptionFrame()
+        self.initStyleOption(opt)
+        rect = self.style().subElementRect(QStyle.SE_LineEditContents, opt, self)
+        rect = rect.adjusted(2, 0, -2, 0)       # QLineEdit's own side margin
+        full = self.text()
+        fm = self.fontMetrics()
+        if not full or fm.horizontalAdvance(full) <= rect.width() or self.hasFocus():
+            super().paintEvent(event)           # fits (or being read): as usual
+            return
+        painter = QPainter(self)
+        self.style().drawPrimitive(QStyle.PE_PanelLineEdit, opt, painter, self)
+        group = QPalette.Active if self.isEnabled() else QPalette.Disabled
+        painter.setPen(self.palette().color(group, QPalette.Text))
+        painter.drawText(rect, Qt.AlignVCenter | Qt.AlignLeft,
+                         fm.elidedText(full, Qt.ElideMiddle, rect.width()))
 
 
 def clamp_to_screen(widget, pref_w: int, pref_h: int, margin: int = 48) -> None:

@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 
 from mico360.config import settings
 from mico360.core.tools import Option, Tool
-from mico360.ui.widgets import tip
+from mico360.ui.widgets import ElidingComboBox, tip
 
 
 class _SizeField(QWidget):
@@ -244,6 +244,9 @@ class OptionsWidget(QWidget):
         self._form = QFormLayout()
         self._form.setLabelAlignment(Qt.AlignLeft)
         self._form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        # In a narrow panel a long label ("Max width/height (0 = keep)") gets
+        # its field on the next line instead of being cut off.
+        self._form.setRowWrapPolicy(QFormLayout.WrapLongRows)
         self._form.setHorizontalSpacing(14)
         self._form.setVerticalSpacing(10)
         root.addLayout(self._form)
@@ -323,7 +326,7 @@ class OptionsWidget(QWidget):
             self._no_save_keys.add(opt.key)   # file-specific; never persisted
             field = _PagePlanField(self)
         elif opt.kind == "choice":
-            cb = QComboBox()
+            cb = ElidingComboBox()
             for value, label in opt.choices:
                 cb.addItem(label, value)
             idx = cb.findData(default)
@@ -333,8 +336,8 @@ class OptionsWidget(QWidget):
             cb.currentIndexChanged.connect(self._apply_visibility)
             # Keep long item captions (e.g. "Medium — balanced (recommended)")
             # from forcing the whole options panel wider than it should be: the
-            # closed combo may shrink and elide, while the popup still shows the
-            # full text.
+            # closed combo may shrink and then ends its caption with "…", while
+            # the popup still shows the full text.
             cb.setMinimumContentsLength(6)
             cb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
             cb.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)

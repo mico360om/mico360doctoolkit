@@ -4,7 +4,7 @@ from __future__ import annotations
 import sys
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QCursor, QGuiApplication
+from PySide6.QtGui import QColor, QCursor, QGuiApplication, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -467,7 +467,7 @@ class MainWindow(QMainWindow):
 
     def _build_help_page(self) -> QWidget:
         self.help_page = HelpPage()
-        return self.help_page
+        return self._scrollable(self.help_page)
 
     @staticmethod
     def _scrollable(page: QWidget) -> QScrollArea:
@@ -640,6 +640,16 @@ class MainWindow(QMainWindow):
         app = QApplication.instance()
         if app:
             app.setStyleSheet(stylesheet(theme))
+            # Links in rich-text labels (Help, About, Settings) are drawn in the
+            # palette's Link colour, which a stylesheet can't set: Qt's default
+            # dark blue was barely visible on the dark theme.
+            from mico360.theme import palette as _theme_palette
+            link = QColor(_theme_palette(theme)["info"])
+            pal = app.palette()
+            if pal.color(QPalette.Link) != link:
+                pal.setColor(QPalette.Link, link)
+                pal.setColor(QPalette.LinkVisited, link)
+                app.setPalette(pal)
         self.sidebar.set_theme(theme)
         if hasattr(self, "btn_theme"):
             # Show the icon of the theme you'd switch TO (sun on dark, moon on light).

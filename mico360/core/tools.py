@@ -341,8 +341,9 @@ TOOLS: list[Tool] = [
                 ("image", "Images (one per page)"),
             ]),
             # Word target
-            Option("word_ocr", "OCR scanned pages (recognise text from images)",
-                   "bool", False, hint="Turn on for scanned PDFs with no selectable text.",
+            Option("word_ocr", "OCR scanned pages", "bool", False,
+                   hint="Recognises the text in scanned PDFs that have no "
+                        "selectable text.",
                    visible_when=("target", "word")),
             Option("ocr_lang", "OCR language", "choice", "latin", OCR_LANG_CHOICES,
                    hint="Pick the document's main script.",
@@ -353,8 +354,7 @@ TOOLS: list[Tool] = [
                 ("text", "Editable text only"),
                 ("image", "Exact page image (not editable)"),
             ], visible_when=("target", "pptx")),
-            Option("pptx_ocr", "OCR scanned pages (recognise text from images)",
-                   "bool", False,
+            Option("pptx_ocr", "OCR scanned pages", "bool", False,
                    hint="Makes scanned / image-only pages editable instead of flat images.",
                    visible_when=("target", "pptx")),
             # Image target

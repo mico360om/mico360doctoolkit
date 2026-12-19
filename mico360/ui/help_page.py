@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QLabel, QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 from mico360 import __version__
 from mico360.ui.widgets import Card, section_label
@@ -405,12 +405,9 @@ class HelpPage(QWidget):
         body.setTextFormat(Qt.RichText)
         body.setOpenExternalLinks(True)
         card.add(body)
-
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QScrollArea.NoFrame)
-        scroll.setWidget(card)
-        root.addWidget(scroll, 1)
+        # Full height: the whole page scrolls (see MainWindow._build_help_page)
+        # rather than squeezing this card into a small box of its own.
+        root.addWidget(card)
 
         about = Card()
         about.add(section_label("About"))
@@ -426,3 +423,4 @@ class HelpPage(QWidget):
         about_lbl.setWordWrap(True)
         about.add(about_lbl)
         root.addWidget(about)
+        root.addStretch(1)

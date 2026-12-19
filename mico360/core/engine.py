@@ -135,6 +135,11 @@ class _Worker(QRunnable):
                 need = sum(s.stat().st_size for s in srcs if s.exists())
             except OSError:
                 need = 0
+            # An unusable output folder (missing drive, offline share, no
+            # permission) is named as such, not blamed on the input file.
+            why = self.guard.folder_problem(self.out_dir)
+            if why:
+                raise ProcessError(why)
             require_free_space(self.out_dir, need, self.label)
             # A missing, empty or mislabelled file gets one clear sentence here
             # rather than whatever the PDF / image / Office library would raise.

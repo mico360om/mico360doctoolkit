@@ -101,13 +101,13 @@ def explain_failure(exc: BaseException, sources=()) -> str:
     if isinstance(exc, FileNotFoundError):
         return (f"{subject} can't be found — it was moved, renamed or deleted "
                 "after you added it.")
-    if isinstance(exc, PermissionError):
+    if isinstance(exc, PermissionError) or "permission denied" in text:
         return (f"{subject} can't be read or written — it is open in another "
                 "program, or you don't have permission for that folder.")
     if isinstance(exc, MemoryError):
         return (f"{subject} is too large to process with the memory available. "
                 "Close other apps, or try a lower quality setting.")
-    if "decompressionbomb" in text:
+    if "decompressionbomb" in text or "overly large image" in text:
         return f"{subject} has too many pixels to process safely."
     # MuPDF's "compression bomb detected": a stream unpacks to far more data
     # than expected. The usual harmless cause is repaired on opening (see
@@ -156,6 +156,28 @@ def _norm(path) -> str:
         return os.path.normcase(os.path.abspath(str(path)))
 
 
+def _name_key(path) -> str:
+    """A comparable form of an output name this module hands out, computed
+    without touching the disk. :func:`_norm` resolves the path through the file
+    system, and on Windows that can briefly give a different answer (a long-
+    path prefix) while another thread deletes and re-creates that very file
+    — MuPDF does so when it saves — so a claim could go unrecognised."""
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+# Output names a unit is still writing, in any batch: none may be handed out
+# again — not even with "Overwrite same-named files" on — until that unit has
+# committed or rolled back, so two batches at once can't take over (and lose)
+# each other's half-written files. Guarded by _inflight_lock.
+_inflight: set[str] = set()
+_inflight_lock = threading.Lock()
+
+
+def _is_inflight(path) -> bool:
+    with _inflight_lock:
+        return _name_key(path) in _inflight
+
+
 def _file_key(path):
     """(device, inode) of an existing file, to spot the same file reached by a
     different name (a hard link, a short 8.3 name…). None when unknown."""
@@ -198,11 +220,50 @@ class OutputGuard:
 
     def is_claimed(self, path) -> bool:
         with self._lock:
-            return _norm(path) in self._claimed
+            return _name_key(path) in self._claimed
 
     def claim(self, path) -> None:
         with self._lock:
-            self._claimed.add(_norm(path))
+            self._claimed.add(_name_key(path))
+
+    def folder_problem(self, folder) -> str:
+        """:func:`output_folder_problem` for *folder*, checked once per batch
+        (an offline network share can take ~20 s to time out)."""
+        key = _norm(folder)
+        with self._lock:
+            known = getattr(self, "_folders", None)
+            if known is None:
+                known = self._folders = {}
+            if key in known:
+                return known[key]
+        why = output_folder_problem(folder)
+        with self._lock:
+            self._folders[key] = why
+        return why
+
+
+def output_folder_problem(folder) -> str:
+    """One plain sentence when *folder* can't be used for output, "" when it
+    can. Creates it when missing. A typo'd drive, an offline network share or
+    a file in the way is then reported as the output folder's problem, instead
+    of surfacing later as "the input file can't be found" or an unexpected
+    error."""
+    p = Path(folder)
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+    except FileExistsError:
+        return (f"The output folder '{p}' can't be created: a file is in the way. "
+                "Pick another output folder.")
+    except PermissionError:
+        return (f"You don't have permission to create the output folder '{p}'. "
+                "Pick another output folder.")
+    except OSError as exc:
+        return (f"The output folder '{p}' can't be reached — the drive or network "
+                f"location isn't available ({exc.strerror or exc}). Reconnect it or "
+                "pick another output folder.")
+    if not p.is_dir():
+        return f"The output folder '{p}' isn't a folder. Pick another output folder."
+    return ""
 
 
 def begin_reservations(guard: OutputGuard | None = None, owner=None) -> None:
@@ -215,10 +276,18 @@ def begin_reservations(guard: OutputGuard | None = None, owner=None) -> None:
     _tls.dirs = []
     _tls.guard = guard
     _tls.owner = owner
+    _tls.inflight = []
 
 
 def end_reservations() -> None:
-    """Stop tracking on this thread (after a commit or a rollback)."""
+    """Stop tracking on this thread (after a commit or a rollback), and free
+    the names this unit was writing for other units to use."""
+    held = getattr(_tls, "inflight", None) or []
+    if held:
+        with _inflight_lock:
+            for key in held:
+                _inflight.discard(key)
+    _tls.inflight = []
     _tls.paths = None
     _tls.backups = {}
     _tls.dirs = []
@@ -234,6 +303,14 @@ def _track(path: Path) -> None:
     tracked = getattr(_tls, "paths", None)
     if tracked is not None and path not in tracked:
         tracked.append(path)
+    if tracked is not None:
+        key = _name_key(path)
+        with _inflight_lock:
+            _inflight.add(key)
+        held = getattr(_tls, "inflight", None)
+        if held is None:
+            held = _tls.inflight = []
+        held.append(key)
     guard = getattr(_tls, "guard", None)
     if guard is not None:
         guard.claim(path)
@@ -419,16 +496,16 @@ def unique_path(path: Path, overwrite: bool) -> Path:
         if overwrite:
             if not _tracking():
                 return path                # a direct call outside the engine
-            blocked = guard is not None and (guard.is_input(path)
-                                             or guard.is_claimed(path))
+            blocked = (_is_inflight(path) or guard is not None
+                       and (guard.is_input(path) or guard.is_claimed(path)))
             if not blocked and _take_over(path):
                 return path
-        elif _reserve(path):
+        elif not _is_inflight(path) and _reserve(path):
             return path
         i = 1
         while True:
             cand = parent / f"{stem} ({i}){suffix}"
-            if _reserve(cand):
+            if not _is_inflight(cand) and _reserve(cand):
                 return cand
             i += 1
 
@@ -494,7 +571,7 @@ def build_output_path(
             i = 1
             while True:
                 cand = out_dir / f"{src.stem} ({i}){new_suffix}"
-                if _reserve(cand):
+                if not _is_inflight(cand) and _reserve(cand):
                     return cand
                 i += 1
     target = out_dir / f"{src.stem}{name_suffix}{new_suffix}"

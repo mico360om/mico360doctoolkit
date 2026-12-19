@@ -103,6 +103,17 @@ _FALLBACK_DPI = {"low": 200, "medium": 130, "high": 90}
 _FALLBACK_QUALITY = {"low": 80, "medium": 60, "high": 45}
 
 
+def _unreadable_pdf(src: Path, exc: BaseException) -> ProcessError:
+    """The error for a PDF that can't be read: a locked one says so and how to
+    unlock it, anything else keeps the library's reason."""
+    if "decrypt" in f"{type(exc).__name__} {exc}".lower():
+        return ProcessError(
+            f"'{src.name}' is password-protected. Remove the password first "
+            "(Protect PDF → Remove the password), then try again.")
+    return ProcessError(f"Couldn't read '{src.name}' — it may be corrupt or "
+                        f"password-protected ({exc}).")
+
+
 def _require_readable_pdf(src: Path) -> None:
     """Fail fast with a friendly message when a PDF can't be opened.
 
@@ -114,8 +125,7 @@ def _require_readable_pdf(src: Path) -> None:
     try:
         doc = fitz.open(str(src))
     except Exception as exc:
-        raise ProcessError(f"Couldn't read '{src.name}' — it may be corrupt or "
-                           f"password-protected ({exc}).")
+        raise _unreadable_pdf(src, exc)
     try:
         if getattr(doc, "needs_pass", False):
             raise ProcessError(f"'{src.name}' is password-protected. Remove the "
@@ -498,8 +508,7 @@ def pdf_merge(srcs: list[Path], out_dir: Path, opt: dict, report: Report) -> lis
             reader = PdfReader(str(s))
             _ = len(reader.pages)        # forces decryption of owner-only PDFs
         except Exception as exc:
-            raise ProcessError(f"Couldn't read '{s.name}' — it may be corrupt or "
-                               f"password-protected ({exc}).")
+            raise _unreadable_pdf(s, exc)
         readers.append((s, reader))
 
     name = _safe_output_name(opt.get("output_name"), "merged")
@@ -536,8 +545,7 @@ def pdf_split(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Path]
         reader = PdfReader(str(src))
         n = len(reader.pages)
     except Exception as exc:
-        raise ProcessError(f"Couldn't read '{src.name}' — it may be corrupt or "
-                           f"password-protected ({exc}).")
+        raise _unreadable_pdf(src, exc)
     mode = opt.get("mode", "each")
     overwrite = opt.get("overwrite", False)
     # Unique subfolder per source so two same-named PDFs from different folders
@@ -872,8 +880,7 @@ def pdf_organize(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pa
         reader = PdfReader(str(src))
         n = len(reader.pages)
     except Exception as exc:
-        raise ProcessError(f"Couldn't read '{src.name}' — it may be corrupt or "
-                           f"password-protected ({exc}).")
+        raise _unreadable_pdf(src, exc)
     op = opt.get("operation", "rotate")
 
     if op == "rotate":
@@ -1400,6 +1407,13 @@ _ocr_engine_lock = threading.Lock()
 # at once crashes the process outright, so this lock is a correctness
 # requirement, not an optimisation. Unused on CPU (which is thread-safe).
 _ocr_infer_lock = threading.Lock()
+# Caps CPU inference across EVERY thread too. A batch OCRs several files at
+# once and each file several pages at once; uncapped, a batch of scans ran up
+# to 8 x 8 inferences together, which on a 32-thread PC was 1.5x SLOWER than
+# one file at a time and used 2.5x the memory. The cap matches what a single
+# file already uses, so one file is no slower and a batch no longer thrashes.
+_OCR_CPU_SLOTS = threading.BoundedSemaphore(
+    max(2, min(8, (__import__("os").cpu_count() or 4) // 2)))
 _ocr_active_provider = "CPU"   # set when the engine is built; for status reporting
 # The effective GPU choice (user preference AND DirectML present) the cached
 # engines were built with. When the setting changes, the cache is dropped and
@@ -2074,7 +2088,8 @@ def _ocr_run_adaptive(engine, img):
 
 
 def _ocr_image_lines(engine, img, dpi: int,
-                     min_score: float = _OCR_MIN_SCORE) -> list[tuple[str, tuple]]:
+                     min_score: float = _OCR_MIN_SCORE,
+                     report: Report | None = None) -> list[tuple[str, tuple]]:
     """Run OCR on an already-rendered image; return [(text, (x0,y0,x1,y1))] in
     PDF points. Drops detections below ``min_score`` so noise stays out.
 
@@ -2087,13 +2102,21 @@ def _ocr_image_lines(engine, img, dpi: int,
     place the engine is actually invoked — covers pages within a file AND the
     batch engine running several files at the same time. The GPU is a serial
     resource anyway, so this costs no real throughput. CPU inference is
-    thread-safe and stays fully concurrent.
+    thread-safe and stays concurrent, up to ``_OCR_CPU_SLOTS`` at a time.
+
+    With *report*, a page that was waiting for its turn checks for Cancel
+    before it starts, so cancelling doesn't wait for every queued page.
     """
     if _ocr_must_serialise():
         with _ocr_infer_lock:
+            if report is not None:
+                _check_cancel(report)
             result, factor = _ocr_run_adaptive(engine, img)
     else:
-        result, factor = _ocr_run_adaptive(engine, img)
+        with _OCR_CPU_SLOTS:
+            if report is not None:
+                _check_cancel(report)
+            result, factor = _ocr_run_adaptive(engine, img)
     scale = 72.0 / (dpi * factor)
     lines: list[tuple[str, tuple]] = []
     for box, text, score in (result or []):
@@ -2183,7 +2206,8 @@ def _ocr_pages_concurrent(src: Path, indices: list[int],
                 batch = indices[start:start + chunk]
                 imgs = {i: _render_page_image(doc[i], dpi) for i in batch}  # render (1 thread)
                 for i, lines in zip(batch, ex.map(
-                        lambda i: _ocr_image_lines(engine, *imgs[i]), batch)):
+                        lambda i: _ocr_image_lines(engine, *imgs[i], report=report),
+                        batch)):
                     results[i] = lines
                 done += len(batch)
                 _progress(report, done, len(indices))
@@ -3605,11 +3629,26 @@ def image_compress(src: Path, out_dir: Path, opt: dict, report: Report) -> list[
         im = Image.open(src)
         im.load()
     except Exception as exc:
+        if "decompressionbomb" in type(exc).__name__.lower():
+            raise ProcessError(f"'{src.name}' has too many pixels to process safely "
+                               "(it is larger than about 180 megapixels).")
         raise ProcessError(f"Couldn't open '{src.name}' — it may be corrupt or not "
                            f"a supported image ({exc}).")
 
     # Lossless (default): re-pack with zero pixel change, verified identical.
     if level == "lossless":
+        # It never changes the format or the size, so say so rather than
+        # silently ignoring what was picked for those two.
+        same_fmt = {"jpg": (".jpg", ".jpeg"), "png": (".png",), "webp": (".webp",)}
+        ignored = []
+        if out_format != "keep" and src.suffix.lower() not in same_fmt.get(out_format, ()):
+            ignored.append("Output format")
+        if max_dim and max(im.size) > max_dim:
+            ignored.append("Max width/height")
+        if ignored:
+            _report_warning(report, f"{' and '.join(ignored)} not applied: the Lossless "
+                                    "level keeps the original format and size. Pick "
+                                    "Low, Medium or High to change them.")
         return _image_compress_lossless(src, im, out_dir, opt, before, report)
 
     if out_format == "keep":
@@ -3658,18 +3697,24 @@ def image_compress(src: Path, out_dir: Path, opt: dict, report: Report) -> list[
 
     out = build_output_path(src, out_dir, ext, name_suffix="_compressed", overwrite=overwrite,
                             numbered=opt.get("same_as_source", False))
+    # Keep the colour profile when it fits the pixels as saved; otherwise (e.g.
+    # a CMYK photo saved as PNG or JPEG) convert the pixels to sRGB instead of
+    # failing or tagging RGB pixels with a CMYK profile.
+    managed = [_colour_managed(f, ext.lstrip("."), icc) for f in frames]
+    frames, icc = [m[0] for m in managed], managed[0][1]
+    im = frames[0]
     save_kwargs: dict = {}
     if ext in (".jpg", ".jpeg"):
         im = _flatten_rgb(im)          # transparency → white, not black
         save_kwargs = {"quality": quality, "optimize": True, "progressive": True}
     elif ext == ".webp":
         save_kwargs = {"quality": quality, "method": 6}
-    if icc and ext in (".jpg", ".jpeg", ".webp", ".png"):
-        save_kwargs["icc_profile"] = icc      # keep colours accurate
     elif ext == ".png":
         if im.mode not in ("RGBA", "RGB", "P", "L"):
             im = im.convert("RGBA")
         save_kwargs = {"optimize": True}
+    if icc:
+        save_kwargs["icc_profile"] = icc      # keep colours accurate
     if len(frames) > 1:                       # animated / multi-page WebP
         save_kwargs.update(save_all=True, append_images=frames[1:],
                            **_webp_timing(timing))
@@ -3773,8 +3818,7 @@ def _open_reader(src: Path):
         reader = PdfReader(str(src))
         return reader, len(reader.pages)
     except Exception as exc:
-        raise ProcessError(f"Couldn't read '{src.name}' — it may be corrupt or "
-                           f"password-protected ({exc}).")
+        raise _unreadable_pdf(src, exc)
 
 
 def _write_pdf(writer, src: Path, out_dir: Path, opt: dict, suffix: str,
@@ -3851,7 +3895,9 @@ def pdf_page_numbers(src: Path, out_dir: Path, opt: dict, report: Report) -> lis
     except Exception as exc:
         raise ProcessError(f"Couldn't open '{src.name}' ({exc}).")
     try:
-        total = doc.page_count
+        # "n / N": N is the last number printed, so numbering that starts at
+        # 5 on a 6-page PDF reads 5 / 10 … 10 / 10, not 5 / 6 … 10 / 6.
+        total = start + doc.page_count - 1
         for i, page in enumerate(doc):
             _check_cancel(report)
             num = start + i
@@ -4236,7 +4282,6 @@ def pdf_metadata(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pa
     privacy = str(opt.get("privacy", "") or "")
     if privacy in ("all", "scrub"):
         import datetime
-        info = writer._info.get_object()
         if privacy == "all":
             extra = _scrub_document(writer, set(), report)
             for key in ("/Metadata", "/Lang"):
@@ -4249,6 +4294,8 @@ def pdf_metadata(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pa
         else:  # scrub: keep only Title/Subject/Keywords (+Trapped), reset dates
             extra = _scrub_document(
                 writer, {"/Title", "/Subject", "/Keywords", "/Trapped"}, report)
+            if writer._info is None:        # the PDF had no Info dictionary at all
+                writer.add_metadata({})
             info = writer._info.get_object()
             stamp = create_string_object(_pdf_date(datetime.datetime.now()))
             info[NameObject("/CreationDate")] = stamp
@@ -4751,6 +4798,12 @@ def _pdf_ocr_run(src: Path, orig: Path, out_dir: Path, opt: dict,
     finally:
         doc.close()
     report(f"Added a searchable text layer ({added} snippets) → {out.name}")
+    if not added:
+        # Done, but say so: a blank, very faint or undecodable scan gives a
+        # copy that still can't be searched.
+        _report_warning(report, "No text was recognised on the scanned pages, so "
+                                "the new file isn't searchable. The scan may be "
+                                "blank, too faint or damaged.")
     return [out]
 
 

@@ -44,7 +44,7 @@ from mico360.ui.file_collector import MAX_FILES, collect_entries
 from mico360.ui.options_widget import OptionsWidget
 from mico360.ui.widgets import (
     ROLE_NAME, ROLE_STATE, ROLE_SUB, Card, Chip, DropArea, FileListWidget,
-    QueueRowDelegate, ResponsiveRow, section_label, tip)
+    PathField, QueueRowDelegate, ResponsiveRow, section_label, tip)
 
 log = get_logger("mico360.ui")
 
@@ -375,9 +375,7 @@ class ToolPage(QWidget):
 
         card.add(section_label("Output"))
         out_row = QHBoxLayout()
-        self.out_edit = QLineEdit()
-        self.out_edit.setReadOnly(True)
-        self.out_edit.setCursorPosition(0)
+        self.out_edit = PathField()      # long paths shown as C:\…\Folder
         self._set_output_path(settings.output_dir)
         btn_out = QPushButton("Change")
         btn_out.setObjectName("Ghost")
