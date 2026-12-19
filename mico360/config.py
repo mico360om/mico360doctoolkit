@@ -48,6 +48,10 @@ class Settings:
         else:
             self._s = QSettings(QSettings.IniFormat, QSettings.UserScope, ORG, APP)
 
+    def file_path(self) -> str:
+        """The INI file these settings live in (a throw-away one in tests)."""
+        return self._s.fileName()
+
     # --- generic helpers -------------------------------------------------
     def _get(self, key: str, default, cast):
         val = self._s.value(key, default)

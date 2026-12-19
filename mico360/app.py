@@ -282,6 +282,16 @@ def main() -> int:
                  "forwarded a request to" if open_req else "signalled")
         return 0
 
+    # Only the one running instance: put back files that an interrupted run
+    # (the app killed or crashed mid-file) left only in their hidden backup.
+    try:
+        from mico360.core.util import recover_interrupted_backups
+        restored = recover_interrupted_backups()
+        if restored:
+            log.warning("put back %d file(s) an interrupted run was replacing", restored)
+    except Exception:
+        log.debug("backup recovery failed", exc_info=True)
+
     # Square app icon — this is what the macOS Dock / Windows taskbar show when
     # running from source. (The wide word-mark squashes to a sliver there.)
     from mico360.ui.icons import app_icon

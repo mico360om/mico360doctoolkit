@@ -196,6 +196,16 @@ class _Worker(QRunnable):
                 self.label, False,
                 message=known or tidy_message(f"Unexpected error: {exc}", srcs),
                 sources=srcs, index=self.index))
+        except BaseException as exc:  # noqa: BLE001 - e.g. a library's sys.exit()
+            # Without a result the batch never reaches its total: the page
+            # stayed on "Working…" for good and the rest of the queue never ran.
+            rollback_reservations()
+            log.error("%s stopped with %s", self.label, type(exc).__name__, exc_info=True)
+            self.signals.finished.emit(UnitResult(
+                self.label, False,
+                message=f"Unexpected error: the file's processing stopped "
+                        f"({type(exc).__name__}).",
+                sources=srcs, index=self.index))
         finally:
             if not committed:
                 rollback_reservations()      # e.g. a BaseException; no-op if done

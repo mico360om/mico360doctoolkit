@@ -2565,12 +2565,16 @@ def word_to_pdf(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pat
             return [final]
         except Exception as exc:  # noqa: BLE001
             errors.append(f"LibreOffice: {exc}")
+    # Cancel stops LibreOffice by killing it, which lands here as a failure:
+    # stop, rather than convert the whole file again with the next engine.
+    _check_cancel(report)
 
     try:
         if _word_to_pdf_msword(src, final, report):
             return [final]
     except Exception as exc:  # noqa: BLE001
         errors.append(f"Microsoft Word: {exc}")
+    _check_cancel(report)
 
     try:
         _word_to_pdf_python(src, final, report)
@@ -3163,6 +3167,18 @@ def image_to_svg(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pa
       good for photos, where tracing looks poor)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     mode = str(opt.get("mode", "trace")).lower()
+    # A damaged image must fail here: embedding (the tracer's fallback too)
+    # reads only the header, so it turned a truncated file into an SVG with a
+    # broken picture inside, reported as done.
+    from PIL import Image
+    try:
+        with Image.open(str(src)) as probe:
+            probe.load()
+    except Image.DecompressionBombError:
+        raise                                # explained as "too many pixels"
+    except Exception as exc:
+        raise ProcessError(f"Couldn't read the image '{src.name}' — it may be damaged "
+                           f"({exc}).")
     out = build_output_path(src, out_dir, ".svg", overwrite=opt.get("overwrite", False),
                             numbered=opt.get("same_as_source", False))
 
@@ -4917,6 +4933,7 @@ def _office_to_pdf(src: Path, out_dir: Path, opt: dict, report: Report,
             return [final]
         except Exception as exc:  # noqa: BLE001
             errors.append(f"LibreOffice: {exc}")
+    _check_cancel(report)            # a cancelled LibreOffice run isn't a reason to try Office
     try:
         report("Trying Microsoft Office…")
         if _office_com_to_pdf(com_app, src, final):
@@ -4988,15 +5005,20 @@ def _lo_convert_to(soffice: str, src: Path, to_ext: str) -> Path:
     args = [soffice, "--headless", "--norestore", "--invisible", "--nodefault",
             "--nolockcheck", f"-env:UserInstallation={profile.as_uri()}",
             "--convert-to", to_ext, "--outdir", str(tmpdir), str(src)]
+    import shutil
     try:
-        with _office_lock:
-            proc = run_subprocess(args, timeout=300)
-    finally:
-        import shutil
-        shutil.rmtree(profile, ignore_errors=True)
-    produced = tmpdir / f"{src.stem}.{to_ext}"
-    if proc.returncode != 0 or not is_nonempty(produced):
-        raise RuntimeError((proc.stderr or proc.stdout or "no output").strip()[:200])
+        try:
+            with _office_lock:
+                proc = run_subprocess(args, timeout=300)
+        finally:
+            shutil.rmtree(profile, ignore_errors=True)
+        produced = tmpdir / f"{src.stem}.{to_ext}"
+        if proc.returncode != 0 or not is_nonempty(produced):
+            raise RuntimeError((proc.stderr or proc.stdout or "no output").strip()[:200])
+    except BaseException:
+        # The caller only cleans up the folder of a file it got back.
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        raise
     return produced
 
 
