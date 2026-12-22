@@ -24,16 +24,20 @@ def _dedup_strs(value) -> list:
 
 
 def _test_settings_file() -> str:
-    """A throw-away INI when the program is one of our test scripts run
-    directly (python tests/x_test.py) without MICO360_SETTINGS_FILE — such a
-    run once left a test server's address in a user's real AI settings."""
+    """A throw-away INI unless this program is the app itself: the installed
+    one, run.py, or ``python -m mico360``. A test or a script that imports the
+    app without setting MICO360_SETTINGS_FILE twice wrote a test server's
+    address, and once a test key, into a user's real AI settings."""
     import sys
     from pathlib import Path
-    main = Path(sys.argv[0]) if sys.argv and sys.argv[0] else None
-    if main and main.parent.name == "tests" and main.name.endswith("_test.py"):
-        import tempfile
-        return str(Path(tempfile.gettempdir()) / f"mico360_test_{os.getpid()}.ini")
-    return ""
+    if getattr(sys, "frozen", False):
+        return ""
+    package = Path(__file__).resolve().parent
+    main = Path(sys.argv[0] if sys.argv and sys.argv[0] else "-").resolve()
+    if main == package.parent / "run.py" or package in main.parents:
+        return ""
+    import tempfile
+    return str(Path(tempfile.gettempdir()) / f"mico360_test_{os.getpid()}.ini")
 
 
 class Settings:

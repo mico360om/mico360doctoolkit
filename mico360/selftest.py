@@ -203,7 +203,9 @@ def run(report_path: str) -> int:
         return ", ".join(sorted(samples))
     check("create sample files", _make_samples)
 
-    from mico360.core import processors as P
+    import fitz
+
+    from mico360.core import processors as P, util
     # Office → PDF: use the built-in renderer (no engine download, no Word automation).
     P.ensure_libreoffice = lambda *a, **k: None
     P._word_to_pdf_msword = lambda *a, **k: False
@@ -265,6 +267,34 @@ def run(report_path: str) -> int:
             raise AssertionError("the image was embedded, not traced to vector paths")
         return o.name
     check("Image → SVG (trace)", _trace)
+
+    def _helper():
+        """Files from 48 MB, and the pages of long documents, are worked on in a
+        second copy of the app (``--worker``): that must start in the built app
+        too. Asked for directly, because the app itself does without if it can't."""
+        from mico360.core import isolate
+        from mico360.core.tools import TOOLS_BY_ID
+        tool, src = TOOLS_BY_ID["pdf_compress"], S("pdf")
+        opt = {o.key: o.default for o in tool.options}
+        outs = isolate._run_in_helper(tool, src, out / "helper", opt, _Report(), [src],
+                                      lambda: False)
+        if not (outs and outs[0].exists()):
+            raise AssertionError("the helper process gave no file")
+        long = work / "in" / "long.pdf"
+        doc = fitz.open()
+        for i in range(isolate.PAGES_WORTH_SHARING):
+            doc.new_page().insert_text((72, 90), f"Long document, page {i + 1}")
+        doc.save(str(long)); doc.close()
+        real, util.available_memory_bytes = util.available_memory_bytes, lambda: 8 << 30
+        try:
+            n = isolate._page_helpers(isolate.PAGES_WORTH_SHARING, 0)
+            text = _run_tool("to_markdown", long, out / "long")[0].read_text(encoding="utf-8")
+        finally:
+            util.available_memory_bytes = real
+        if any(f"page {i + 1}\n" not in text for i in range(isolate.PAGES_WORTH_SHARING)):
+            raise AssertionError("pages are missing from the long document")
+        return f"{outs[0].name} in a helper; 100 pages shared by {max(n, 1)}"
+    check("Large files (helper process)", _helper)
 
     def _ocr():
         import fitz

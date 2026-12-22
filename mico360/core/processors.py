@@ -10,8 +10,11 @@ Each function has one of two signatures:
 """
 from __future__ import annotations
 
+import math
+import os
 import subprocess
 import threading
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Callable
 
@@ -28,10 +31,15 @@ from mico360.core.util import (
     build_output_path,
     human_size,
     size_change,
+    in_helper,
+    register_child,
+    remove_folder,
     is_nonempty,
+    resource_problem,
     run_subprocess,
     unique_dir,
     unique_path,
+    unregister_child,
 )
 
 log = get_logger("mico360.processors")
@@ -83,6 +91,18 @@ def _progress_frac(report: Report, frac: float) -> None:
             pass
 
 
+def _second_half(report: Report) -> Report:
+    """*report* for the second of two steps: its progress moves the bar from
+    the middle to the end."""
+    def half(message):
+        report(message)
+    half.progress = lambda current, total: _progress_frac(report, 0.5 + current / total / 2)
+    for name in ("cancelled", "warn"):
+        if hasattr(report, name):
+            setattr(half, name, getattr(report, name))
+    return half
+
+
 def _check_cancel(report: Report) -> None:
     """Raise ProcessError('Cancelled') if the user cancelled the batch — lets
     long per-page loops stop promptly instead of running to completion."""
@@ -103,9 +123,20 @@ _FALLBACK_DPI = {"low": 200, "medium": 130, "high": 90}
 _FALLBACK_QUALITY = {"low": 80, "medium": 60, "high": 45}
 
 
+def _cant_read(src: Path, exc: BaseException, verb: str = "read") -> ProcessError:
+    """The error for a file a library couldn't take: too little memory, a full
+    disk or too many pixels is said plainly (a MemoryError has no text at all,
+    which gave "Couldn't read 'x' ()"), anything else keeps the library's reason."""
+    why = resource_problem(exc, f"'{src.name}'")
+    return ProcessError(why or f"Couldn't {verb} '{src.name}' ({exc}).")
+
+
 def _unreadable_pdf(src: Path, exc: BaseException) -> ProcessError:
     """The error for a PDF that can't be read: a locked one says so and how to
     unlock it, anything else keeps the library's reason."""
+    why = resource_problem(exc, f"'{src.name}'")
+    if why:
+        return ProcessError(why)
     if "decrypt" in f"{type(exc).__name__} {exc}".lower():
         return ProcessError(
             f"'{src.name}' is password-protected. Remove the password first "
@@ -132,6 +163,94 @@ def _require_readable_pdf(src: Path) -> None:
                                "password first, then try again.")
     finally:
         doc.close()
+
+
+# MuPDF looks for duplicate objects (garbage=3 / 4) by comparing each object with
+# every other one: 10,000 small streams of one length took 36 s, and every tool that
+# saves this way froze on a drawing or tagged document with many more. Up to this
+# many objects the search is always quick enough.
+_DEDUPE_FREELY = 2000
+
+
+def _save_pdf(doc, out, garbage: int, **options) -> None:
+    """``doc.save(out, garbage=..., **options)``, with the search for duplicate
+    objects left out when it would find little or take too long."""
+    if doc.xref_length() > _DEDUPE_FREELY and not _dedupe_pays(doc, garbage):
+        doc.save(str(out), garbage=2, **options)
+        # clean=True rewrote the contents in *doc* too, which can make objects alike.
+        if not options.pop("clean", False) or not _dedupe_pays(doc, garbage):
+            return
+    doc.save(str(out), garbage=garbage, **options)
+
+
+def _dedupe_pays(doc, garbage: int) -> bool:
+    """Whether MuPDF's search would make this file at least 1% smaller within
+    about a minute (3 s in the app itself, where it would hold up the window)."""
+    import hashlib
+    from collections import Counter
+    seen: set = set()
+    alike: Counter = Counter()       # dictionary -> different streams that have it
+    n, size, spare, pairs = doc.xref_length(), 0, 0, 0
+    limit = 60 if in_helper() else 3
+    for xref in range(1, n):
+        try:
+            text = doc.xref_object(xref, compressed=True).encode("utf-8", "replace")
+            data = doc.xref_stream_raw(xref) if doc.xref_is_stream(xref) else None
+        except Exception:
+            continue
+        size += len(text) + len(data or b"")
+        head = hashlib.md5(text, usedforsecurity=False).digest()
+        key = head if data is None else head + hashlib.md5(
+            data, usedforsecurity=False).digest()
+        if key not in seen:
+            seen.add(key)
+            if data is not None and garbage >= 4:
+                pairs += alike[head]
+                alike[head] += 1
+            # Measured: 0.04 us to tell two objects apart, 0.7 us when only their
+            # data differs.
+            if n * len(seen) * 4e-8 + pairs * 7e-7 > limit:
+                return False
+        elif data is None or garbage >= 4:     # 3 never compares stream data
+            spare += len(text) + len(data or b"")
+    return spare * 100 >= size
+
+
+def _allow_big_pdfs(*sizes: int) -> None:
+    """Let pypdf read files of *sizes* bytes.
+
+    pypdf stops at any stream of over 75 MB and any list of over 100,000 items,
+    to protect servers from hostile uploads. Here the file is the user's own,
+    and the limit did harm: a PDF with one bigger image failed, and Merge, Split,
+    Extract and Protect quietly left out a bigger attachment. No stream or list
+    can be larger than the file it is in, so that is the limit instead."""
+    size = max(sizes, default=0)
+    try:
+        from pypdf import overwrite_configuration
+        from pypdf._configuration import Configuration
+    except ImportError:                      # an older pypdf: module constants
+        from pypdf import filters
+        old = getattr(filters, "MAX_DECLARED_STREAM_LENGTH", None)
+        if old is not None and old < size:
+            filters.MAX_DECLARED_STREAM_LENGTH = size
+        return
+    base = Configuration()
+    want = {"maximum_declared_stream_length": size, "array_maximum_element_count": size // 2,
+            "dictionary_maximum_element_count": size // 4,
+            "page_tree_maximum_entries": size // 16, "outline_maximum_entries": size // 16,
+            "form_fields_maximum_entries": size // 16}
+    overwrite_configuration(base, **{k: max(v, getattr(base, k)) for k, v in want.items()
+                                     if hasattr(base, k)})
+
+
+def _pdf_reader(src: Path):
+    """``PdfReader(src)`` that takes a PDF of any size."""
+    from pypdf import PdfReader
+    try:
+        _allow_big_pdfs(src.stat().st_size)
+    except OSError:
+        pass                                 # the reader reports a missing file
+    return PdfReader(str(src))
 
 
 def pdf_compress(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Path]:
@@ -243,8 +362,8 @@ def _pymupdf_compress(src: Path, out: Path, level: str, opt: dict, report: Repor
                 report(f"Image recompression unavailable ({exc}); rebuilding only.")
         _progress_frac(report, 0.35)
         report("Rebuilding the PDF…")
-        doc.save(str(out), garbage=4, deflate=True, deflate_images=True,
-                 deflate_fonts=True, clean=True)
+        _save_pdf(doc, out, garbage=4, deflate=True, deflate_images=True,
+                  deflate_fonts=True, clean=True)
         _progress_frac(report, 0.5)
     finally:
         doc.close()
@@ -267,6 +386,41 @@ def _links_signature(page) -> list:
 _VERIFY_RENDER_MAX_PAGES = 25
 
 
+def _lost_image(doc, page, new_page) -> bool:
+    """Whether an image of *page* is missing from *new_page* because the engine
+    couldn't read it. (It leaves such an image out without an error. One that is
+    listed but never drawn is dropped on purpose, and can be read.)"""
+    images = page.get_images(full=True)
+    if len(new_page.get_images(full=True)) >= len(images):
+        return False
+    for im in images:
+        try:
+            data = doc.extract_image(im[0]).get("image")
+        except Exception:
+            return True
+        if not isinstance(data, bytes) or not data:
+            return True
+    return False
+
+
+def _same_images(a, images_a, b, images_b) -> bool:
+    """Whether a page's images hold the same data in both documents. Compared
+    as they are stored first: unpacking one 530 MB picture takes 20 seconds."""
+    import hashlib
+
+    def digests(doc, images, stored: bool) -> list:
+        return sorted(
+            (hashlib.sha1(doc.xref_stream_raw(im[0]) if stored
+                          else doc.extract_image(im[0])["image"]).hexdigest(),
+             str(im[2:9]) if stored else "") for im in images)
+    try:
+        if digests(a, images_a, True) == digests(b, images_b, True):
+            return True
+    except Exception:
+        log.debug("couldn't compare the images as stored", exc_info=True)
+    return digests(a, images_a, False) == digests(b, images_b, False)
+
+
 def verify_pdf_integrity(src_path, out_path, mode: str = "strict", report=None,
                          prog_base: float = 0.0, prog_span: float = 1.0):
     """Confirm a processed PDF preserved the original's content.
@@ -277,7 +431,8 @@ def verify_pdf_integrity(src_path, out_path, mode: str = "strict", report=None,
       count, text, links, bookmarks, attachments, fonts, metadata, image bytes,
       and (on smaller PDFs) the rendered appearance of every page.
     * ``mode="structural"`` (lossy compression) — the things that must never be
-      lost must match: page count, text, links, bookmarks, attachments.
+      lost must match: page count, text, links, bookmarks, attachments, and no
+      image may have gone missing.
 
     Progress is reported per page into the sub-range ``[prog_base, prog_base +
     prog_span]`` so a long verification of a big file keeps the bar moving.
@@ -311,6 +466,8 @@ def verify_pdf_integrity(src_path, out_path, mode: str = "strict", report=None,
                 diffs.append(f"page {i + 1}: text changed")
             if _links_signature(pa) != _links_signature(pb):
                 diffs.append(f"page {i + 1}: links / annotations changed")
+            if not strict and _lost_image(a, pa, pb):
+                diffs.append(f"page {i + 1}: an image couldn't be read")
             if strict:
                 fa = sorted(f[3] for f in pa.get_fonts(full=True))
                 fb = sorted(f[3] for f in pb.get_fonts(full=True))
@@ -319,13 +476,8 @@ def verify_pdf_integrity(src_path, out_path, mode: str = "strict", report=None,
                 ia, ib = pa.get_images(full=True), pb.get_images(full=True)
                 if len(ia) != len(ib):
                     diffs.append(f"page {i + 1}: image count {len(ia)} → {len(ib)}")
-                else:
-                    ha = sorted(hashlib.sha1(a.extract_image(im[0])["image"]).hexdigest()
-                                for im in ia)
-                    hb = sorted(hashlib.sha1(b.extract_image(im[0])["image"]).hexdigest()
-                                for im in ib)
-                    if ha != hb:
-                        diffs.append(f"page {i + 1}: image data changed")
+                elif not _same_images(a, ia, b, ib):
+                    diffs.append(f"page {i + 1}: image data changed")
                 if render_check:
                     ra = hashlib.sha1(pa.get_pixmap(dpi=_fit_render_dpi(pa, 100)).samples).hexdigest()
                     rb = hashlib.sha1(pb.get_pixmap(dpi=_fit_render_dpi(pb, 100)).samples).hexdigest()
@@ -350,8 +502,8 @@ def _pdf_compress_lossless(src: Path, out: Path, before: int, report: Report) ->
     doc = open_pdf(src)
     try:
         doc.set_metadata(dict(doc.metadata))   # keep all metadata exactly
-        doc.save(str(out), garbage=4, deflate=True, deflate_images=False,
-                 deflate_fonts=True, clean=True)
+        _save_pdf(doc, out, garbage=4, deflate=True, deflate_images=False,
+                  deflate_fonts=True, clean=True)
     finally:
         doc.close()
 
@@ -417,8 +569,8 @@ def _pdf_compress_to_target(src: Path, out: Path, target_bytes: int,
                                        quality=quality, lossy=True, lossless=True)
                 except Exception:  # pragma: no cover
                     pass
-            doc.save(str(out), garbage=4, deflate=True, deflate_images=True,
-                     deflate_fonts=True, clean=True)
+            _save_pdf(doc, out, garbage=4, deflate=True, deflate_images=True,
+                      deflate_fonts=True, clean=True)
         finally:
             doc.close()
         return out.stat().st_size
@@ -499,6 +651,7 @@ def pdf_merge(srcs: list[Path], out_dir: Path, opt: dict, report: Report) -> lis
 
     if len(srcs) < 2:
         raise ProcessError("Select at least two PDF files to merge.")
+    _allow_big_pdfs(*(s.stat().st_size for s in srcs if s.exists()))
     # Open and validate EVERY input before reserving the output name, so a bad
     # file fails cleanly without leaving an empty placeholder behind.
     readers = []
@@ -528,7 +681,8 @@ def pdf_merge(srcs: list[Path], out_dir: Path, opt: dict, report: Report) -> lis
         writer.add_metadata(meta)
     # Attachments from every file, the first file's XMP, and each file's page
     # labels — a plain append() drops all three.
-    _carry_document_parts(writer, [(r, list(range(len(r.pages)))) for _s, r in readers])
+    _carry_document_parts(writer, [(r, list(range(len(r.pages)))) for _s, r in readers],
+                          report)
     with open(out, "wb") as fh:
         writer.write(fh)
     report(f"Merged {len(srcs)} files / {total} pages → {out.name}")
@@ -539,10 +693,8 @@ def pdf_merge(srcs: list[Path], out_dir: Path, opt: dict, report: Report) -> lis
 # Split PDF (per-file → many outputs)
 # =========================================================================
 def pdf_split(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Path]:
-    from pypdf import PdfReader
-
     try:
-        reader = PdfReader(str(src))
+        reader = _pdf_reader(src)
         n = len(reader.pages)
     except Exception as exc:
         raise _unreadable_pdf(src, exc)
@@ -553,8 +705,13 @@ def pdf_split(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Path]
     dest = unique_dir(out_dir / src.stem)
     outputs: list[Path] = []
 
+    parts = {"each": n, "every_n": math.ceil(n / max(1, int(opt.get("every_n", 1) or 1))),
+             "ranges": len(_spec_tokens(opt.get("ranges", "")))}.get(mode, 1)
+    attach_once = _attach_once(reader, parts, report)
+
     def write_pages(indices: list[int], label: str) -> None:
-        w = _subset_writer(reader, indices)   # keeps bookmarks + metadata
+        w = _subset_writer(reader, indices, report,   # keeps bookmarks + metadata
+                           attachments=not (attach_once and outputs))
         p = unique_path(dest / f"{src.stem}_{label}.pdf", overwrite)
         with open(p, "wb") as fh:
             w.write(fh)
@@ -683,7 +840,8 @@ def _page_set(spec: str, n: int, default_all: bool = False) -> set:
 # =========================================================================
 # Organize PDF — rotate / delete / extract / reorder pages
 # =========================================================================
-def _subset_writer(reader, pages: list[int]):
+def _subset_writer(reader, pages: list[int], report: Report | None = None,
+                   attachments: bool = True):
     """A writer holding ``pages`` of ``reader`` in the given order (duplicates
     allowed), keeping the bookmarks that point at those pages, the document
     metadata (Info and XMP), embedded attachments and the pages' labels — a
@@ -699,7 +857,7 @@ def _subset_writer(reader, pages: list[int]):
     meta = _string_metadata(reader)
     if meta:
         writer.add_metadata(meta)
-    _carry_document_parts(writer, [(reader, list(pages))])
+    _carry_document_parts(writer, [(reader, list(pages))], report, attachments)
     return writer
 
 
@@ -797,7 +955,51 @@ def _clone_into(obj, writer):
     return ref if ref is not None else c
 
 
-def _carry_document_parts(writer, sources) -> None:
+def _attachment_data_kept(spec) -> bool:
+    """Whether a copied file specification still holds its file's data."""
+    from pypdf.generic import StreamObject
+    try:
+        ef = spec.get_object().get("/EF")
+        if ef is None:
+            return True                      # a link to an outside file: no data
+        ef = ef.get_object()
+        return any(isinstance(ef[k].get_object(), StreamObject)
+                   for k in ("/F", "/UF", "/DOS", "/Mac", "/Unix") if k in ef)
+    except Exception:
+        return False
+
+
+# Splitting copies the files attached to a PDF into every part, up to this much
+# extra in all; beyond it (a 500 MB attachment x 20 pages = 10 GB) once only.
+_ATTACHMENT_COPIES_MAX = 200 * 1024 * 1024
+
+
+def _attachment_bytes(reader) -> int:
+    """Size, as stored, of all the files attached to a PDF."""
+    total = 0
+    for _name, spec in _embedded_files(reader):
+        try:
+            ef = spec.get_object()["/EF"].get_object()
+            total += len(next(iter(ef.values())).get_object()._data)
+        except Exception:
+            log.debug("couldn't size an attachment", exc_info=True)
+    return total
+
+
+def _attach_once(reader, parts: int, report: Report) -> bool:
+    """Whether a PDF cut into *parts* files keeps its attachments in the first
+    one only (and says so), because copies in all of them would be too much."""
+    attached = _attachment_bytes(reader) if parts > 1 else 0
+    if attached * (parts - 1) <= _ATTACHMENT_COPIES_MAX:
+        return False
+    _report_warning(report, f"The files attached to this PDF ({human_size(attached)}) are "
+                            f"kept in the first part only. A copy in all {parts} parts "
+                            f"would take {human_size(attached * parts)}.")
+    return True
+
+
+def _carry_document_parts(writer, sources, report: Report | None = None,
+                          attachments: bool = True) -> None:
     """Copy what lives at document level — not on pages — into ``writer``:
     embedded attachments (with their descriptions and dates), the XMP metadata
     stream and the catalog's associated files of the FIRST source, and page
@@ -806,14 +1008,15 @@ def _carry_document_parts(writer, sources) -> None:
     ``sources`` is a list of (reader, [page indices in output order]); their
     pages appear in ``writer`` in that order, one source after the other. Any
     part that can't be copied is skipped — the pages themselves are never at
-    risk."""
+    risk — but a lost attachment is reported as a warning."""
     from pypdf.generic import (ArrayObject, DictionaryObject, NameObject,
                                create_string_object)
     root = writer._root_object
     first_reader = sources[0][0] if sources else None
 
     # XMP metadata and associated files (/AF, PDF/A-3) of the first document.
-    for key in ("/Metadata", "/AF"):
+    # (/AF points at attachments, so it goes where they go.)
+    for key in ("/Metadata", "/AF") if attachments else ("/Metadata",):
         try:
             val = first_reader.trailer["/Root"].get(key) if first_reader else None
             if val is not None and key not in root:
@@ -822,16 +1025,22 @@ def _carry_document_parts(writer, sources) -> None:
             log.debug("couldn't carry %s", key, exc_info=True)
 
     # Embedded attachments from every source; a repeated name gets " (2)" etc.
+    lost: list[str] = []
     try:
         entries, used = [], set()
-        for reader, _pages in sources:
+        for reader, _pages in sources if attachments else ():
             for name, spec in _embedded_files(reader):
+                lost.append(name)            # until its copy is seen to be whole
                 base, k, final = name, 2, name
                 while final in used:
                     final = f"{base} ({k})"
                     k += 1
+                copy = _clone_into(spec, writer)
+                if not _attachment_data_kept(copy):
+                    continue
+                lost.pop()
                 used.add(final)
-                entries.append((final, _clone_into(spec, writer)))
+                entries.append((final, copy))
         if entries:
             entries.sort(key=lambda e: e[0])
             arr = ArrayObject()
@@ -845,8 +1054,15 @@ def _carry_document_parts(writer, sources) -> None:
                 root[NameObject("/Names")] = writer._add_object(names)
             names[NameObject("/EmbeddedFiles")] = writer._add_object(
                 DictionaryObject({NameObject("/Names"): arr}))
+    except MemoryError:
+        raise
     except Exception:
-        log.debug("couldn't carry attachments", exc_info=True)
+        log.warning("couldn't carry attachments", exc_info=True)
+        lost = lost or ["attachments"]
+    if lost and report is not None:
+        shown = ", ".join(f"'{n}'" for n in lost[:3]) + ("…" if len(lost) > 3 else "")
+        _report_warning(report, "Not every file attached to the PDF could be copied, so "
+                                f"it is missing from the result: {shown}.")
 
     # Page labels: each output page keeps the label it had in its source.
     try:
@@ -874,10 +1090,10 @@ def _carry_document_parts(writer, sources) -> None:
 
 
 def pdf_organize(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Path]:
-    from pypdf import PdfReader, PdfWriter
+    from pypdf import PdfWriter
 
     try:
-        reader = PdfReader(str(src))
+        reader = _pdf_reader(src)
         n = len(reader.pages)
     except Exception as exc:
         raise _unreadable_pdf(src, exc)
@@ -903,7 +1119,7 @@ def pdf_organize(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pa
         kept = [i for i in range(n) if i not in remove]
         if not kept:
             raise ProcessError("That would delete every page.")
-        writer = _subset_writer(reader, kept)
+        writer = _subset_writer(reader, kept, report)
         suffix = "_pages-removed"
     elif op in ("extract", "reorder"):
         key = "ext_pages" if op == "extract" else "order"
@@ -922,7 +1138,7 @@ def pdf_organize(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pa
                     f"Reorder needs every page listed, in the order you want. "
                     f"Missing: {shown}. (To keep only some pages, use "
                     f"“Extract pages” instead.)")
-        writer = _subset_writer(reader, order)
+        writer = _subset_writer(reader, order, report)
         suffix = "_extracted" if op == "extract" else "_reordered"
     elif op == "visual":
         return _organize_visual(src, out_dir, opt, report, n)
@@ -946,8 +1162,6 @@ def _organize_visual(src: Path, out_dir: Path, opt: dict, report: Report,
     plan = {"n_src": int, "groups": [[{"src": int, "rotate": int}, ...], ...]}
     One group per output file; pages absent from every group are dropped.
     """
-    from pypdf import PdfReader
-
     plan = opt.get("plan") or {}
     groups = [g for g in (plan.get("groups") or []) if g]
     if not groups:
@@ -978,13 +1192,15 @@ def _organize_visual(src: Path, out_dir: Path, opt: dict, report: Report,
     multi = len(groups) > 1
     outputs: list[Path] = []
     done = 0
+    attach_once = multi and _attach_once(_pdf_reader(src), len(groups), report)
     for part, g in enumerate(groups, start=1):
         _check_cancel(report)
         # A fresh reader per output keeps per-page rotation from leaking across
         # files when the same source page appears more than once.
-        rg = PdfReader(str(src))
+        rg = _pdf_reader(src)
         # Keeps bookmarks to the kept pages and the document metadata.
-        writer = _subset_writer(rg, [int(item["src"]) for item in g])
+        writer = _subset_writer(rg, [int(item["src"]) for item in g], report,
+                                attachments=not (attach_once and outputs))
         for k, item in enumerate(g):
             rot = int(item.get("rotate", 0)) % 360
             if rot:
@@ -1008,14 +1224,14 @@ def _organize_visual(src: Path, out_dir: Path, opt: dict, report: Report,
 # Protect / Unlock PDF — add or remove a password
 # =========================================================================
 def pdf_protect(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Path]:
-    from pypdf import PdfReader, PdfWriter
+    from pypdf import PdfWriter
 
     op = opt.get("operation", "protect")
     pw = opt.get("password", "") or ""
     try:
-        reader = PdfReader(str(src))
+        reader = _pdf_reader(src)
     except Exception as exc:
-        raise ProcessError(f"Couldn't read '{src.name}' ({exc}).")
+        raise _cant_read(src, exc, "read")
 
     if reader.is_encrypted:
         try:
@@ -1041,19 +1257,14 @@ def pdf_protect(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pat
     # fields, metadata and page labels survive protecting / unlocking.
     try:
         writer = PdfWriter(clone_from=reader)
+    except MemoryError as exc:
+        raise _cant_read(src, exc)
     except Exception:
-        writer = PdfWriter()
+        log.debug("whole-document copy failed; copying page by page", exc_info=True)
         try:
-            for page in reader.pages:
-                writer.add_page(page)
+            writer = _subset_writer(reader, list(range(len(reader.pages))), report)
         except Exception as exc:
-            raise ProcessError(f"Couldn't read pages from '{src.name}' ({exc}).")
-        try:
-            meta = _string_metadata(reader)
-            if meta:
-                writer.add_metadata(meta)
-        except Exception:
-            pass
+            raise _cant_read(src, exc)
 
     if op == "protect":
         # Prefer strong AES-256 (needs `cryptography`); fall back to the
@@ -1144,7 +1355,7 @@ def pdf_watermark(src: Path, out_dir: Path, opt: dict, report: Report) -> list[P
     try:
         doc = open_pdf(src)
     except Exception as exc:
-        raise ProcessError(f"Couldn't open '{src.name}' ({exc}).")
+        raise _cant_read(src, exc, "open")
     try:
         for i, page in enumerate(doc):
             _check_cancel(report)
@@ -1164,7 +1375,7 @@ def pdf_watermark(src: Path, out_dir: Path, opt: dict, report: Report) -> list[P
                                 overwrite=opt.get("overwrite", False),
                                 numbered=opt.get("same_as_source", False))
         pages = doc.page_count
-        doc.save(str(out), garbage=3, deflate=True)
+        _save_pdf(doc, out, garbage=3, deflate=True)
     finally:
         doc.close()
     report(f"Watermarked {pages} page(s) → {out.name}")
@@ -1207,7 +1418,7 @@ def _pdf_watermark_image(src: Path, out_dir: Path, opt: dict, report: Report,
         try:
             doc = open_pdf(src)
         except Exception as exc:
-            raise ProcessError(f"Couldn't open '{src.name}' ({exc}).")
+            raise _cant_read(src, exc, "open")
         try:
             for i, page in enumerate(doc):
                 _check_cancel(report)
@@ -1224,7 +1435,7 @@ def _pdf_watermark_image(src: Path, out_dir: Path, opt: dict, report: Report,
                                     overwrite=opt.get("overwrite", False),
                                     numbered=opt.get("same_as_source", False))
             pages = doc.page_count
-            doc.save(str(out), garbage=3, deflate=True)
+            _save_pdf(doc, out, garbage=3, deflate=True)
         finally:
             doc.close()
     finally:
@@ -1239,6 +1450,51 @@ def _pdf_watermark_image(src: Path, out_dir: Path, opt: dict, report: Report,
 # =========================================================================
 # PDF → Word
 # =========================================================================
+def _some_of(numbers: list[int], most: int = 10) -> str:
+    """"3, 7, 12" — with "and N more" after the first *most*."""
+    text = ", ".join(str(n) for n in numbers[:most])
+    return text + (f" and {len(numbers) - most} more" if len(numbers) > most else "")
+
+
+def _word_pages(src: Path, pages):
+    """Each of *pages* laid out by pdf2docx and ready for Word; None for one it
+    can't handle (for isolate.map_pages). These are the steps of the library's
+    ``Converter.parse``, taken page by page: it takes each step for the whole
+    document first, so there was no progress, no Cancel, and every page was
+    held in memory."""
+    from pdf2docx import Converter
+    from pdf2docx.font.Fonts import Fonts
+    from pdf2docx.page.Page import Page
+    from pdf2docx.page.RawPageFactory import RawPageFactory
+    cv = Converter(str(src))
+    try:
+        # pdf2docx opens the PDF itself: give its document the same repair
+        # open_pdf does, or a large plot image fails the whole conversion.
+        repair_overlong_images(cv.fitz_doc)
+        how = cv.default_settings
+        fonts = Fonts.extract(cv.fitz_doc)
+        for i in pages:
+            page = Page(id=i, skip_parsing=False)
+            try:
+                raw = RawPageFactory.create(page_engine=cv.fitz_doc[i])
+                raw.restore(**how)
+                raw.clean_up(**how)
+                raw.process_font(fonts)
+                page.width, page.height = raw.width, raw.height
+                page.float_images.extend(raw.blocks.floating_image_blocks)
+                raw.margin = page.margin = raw.calculate_margin(**how)
+                page.sections.extend(raw.parse_section(**how))
+                page.parse(**how)
+            except MemoryError:
+                raise
+            except Exception:
+                log.warning("pdf2docx couldn't lay out page %d", i + 1, exc_info=True)
+                page = None
+            yield page
+    finally:
+        cv.close()
+
+
 def pdf_to_word(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Path]:
     out = build_output_path(src, out_dir, ".docx", overwrite=opt.get("overwrite", False),
                             numbered=opt.get("same_as_source", False))
@@ -1258,27 +1514,65 @@ def pdf_to_word(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pat
             return [out]
 
     try:
-        from pdf2docx import Converter
+        import pdf2docx  # noqa: F401
+        from docx import Document
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
     except Exception as exc:  # pragma: no cover
         raise ProcessError(f"pdf2docx is not available: {exc}")
+    from mico360.core.isolate import map_pages
     report("Converting layout to Word…")
-    cv = Converter(str(src))
-    try:
-        # pdf2docx opens the PDF itself: give its document the same repair
-        # open_pdf does, or a large plot image fails the whole conversion.
-        repair_overlong_images(cv.fitz_doc)
-        cv.convert(str(out), start=0, end=None)
-    finally:
-        cv.close()
+    if not npages:
+        doc = open_pdf(src)
+        npages = doc.page_count
+        doc.close()
+    word, lost = Document(), []
+    # Finished pages are put aside: pdf2docx and python-docx search the whole
+    # document again and again, slower with each page. Only the highest id in
+    # them stays behind, so that the next picture gets a new one.
+    body, finished, p_tag = word.element.body, OxmlElement("w:finished"), qn("w:p")
+    last_id = OxmlElement("w:lastId")
+    body.addnext(last_id)
+    share = 0.5 if image_pages else 1.0      # of the bar; the rest is for the OCR
+    with closing(map_pages(_word_pages, src, npages, report)) as pages:
+        for i, page in enumerate(pages):
+            _check_cancel(report)
+            try:
+                if page is not None:
+                    page.make_docx(word)
+            except MemoryError:
+                raise
+            except Exception:
+                log.warning("page %d couldn't be written to Word", i + 1, exc_info=True)
+                page = None
+            if page is None:
+                lost.append(i + 1)
+            keep, paragraphs = len(body) - 1, 2      # the next page looks at the last two
+            while keep and paragraphs:
+                keep -= 1
+                paragraphs -= body[keep].tag == p_tag
+            last_id.set("id", str(word.part.next_id - 1))
+            finished.extend(body[:keep])
+            _progress_frac(report, share * (i + 1) / npages)
+    if len(lost) == npages:
+        raise ProcessError("None of the pages could be converted to Word. Try PDF → Images, "
+                           "or run Searchable PDF (OCR) on the file first.")
+    body[0:0] = list(finished)
+    word.element.remove(last_id)
+    word.save(str(out))
     if not is_nonempty(out):
         raise ProcessError("Conversion produced no output.")
+    if lost:
+        _report_warning(report, f"{len(lost)} page(s) couldn't be converted and are missing "
+                                f"or incomplete in the Word file: {_some_of(lost)}.")
     if image_pages:
         # Mixed document: some pages are scans. pdf2docx keeps them as pictures;
         # recognise their text too so it's editable/searchable in Word.
         lang = str(opt.get("ocr_lang", "latin"))
         report(f"OCR {len(image_pages)} image-only page(s)…")
         try:
-            page_lines = _ocr_pages_concurrent(src, image_pages, report, lang=lang)
+            page_lines = _ocr_pages_concurrent(src, image_pages, _second_half(report),
+                                               lang=lang)
             _docx_add_ocr_text(out, page_lines, npages, _ocr_lang_is_rtl(lang), report)
         except Exception as exc:            # noqa: BLE001
             _check_cancel(report)           # a cancel still stops the batch
@@ -2147,6 +2441,20 @@ def _ocr_page_lines(engine, page, dpi: int = _OCR_DPI,
 _OCR_BYTES_PER_WORKER = 900 * 1024 * 1024
 
 
+def _ocr_page_bytes(src: Path, indices: list[int], dpi: int) -> int:
+    """Bytes of the largest of these pages as an RGB image at *dpi*."""
+    doc = open_pdf(src)
+    try:
+        largest = 0
+        for i in indices:
+            r = doc[i].rect
+            use = _fit_render_dpi(doc[i], dpi) / 72.0
+            largest = max(largest, int(abs(r.width) * use * abs(r.height) * use * 3))
+        return largest
+    finally:
+        doc.close()
+
+
 def _ocr_pages_concurrent(src: Path, indices: list[int],
                           report: Report,
                           dpi: int = _OCR_DPI,
@@ -2177,9 +2485,13 @@ def _ocr_pages_concurrent(src: Path, indices: list[int],
         workers = 1
     # Each concurrent CPU inference needs its own working memory (large pages at
     # 300-400 dpi): don't start more than the free RAM comfortably allows.
+    # An A0 page at 300 dpi is 418 MB of pixels by itself, and is copied a few
+    # times on the way to the recogniser.
+    page_bytes = _ocr_page_bytes(src, indices, dpi)
     avail = available_memory_bytes()
     if avail:
-        workers = max(1, min(workers, int(avail // _OCR_BYTES_PER_WORKER)))
+        workers = max(1, min(workers, int(
+            avail // (_OCR_BYTES_PER_WORKER + 4 * page_bytes))))
 
     def _serial(todo: list[int], out: dict) -> dict:
         doc = open_pdf(src)
@@ -2196,7 +2508,8 @@ def _ocr_pages_concurrent(src: Path, indices: list[int],
         return _serial(list(indices), {})
 
     results: dict[int, list] = {}
-    chunk = workers * 2
+    chunk = workers * 2 if page_bytes < 64 << 20 else workers
+    imgs: dict = {}
     doc = open_pdf(src)
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
@@ -2204,7 +2517,8 @@ def _ocr_pages_concurrent(src: Path, indices: list[int],
             for start in range(0, len(indices), chunk):
                 _check_cancel(report)
                 batch = indices[start:start + chunk]
-                imgs = {i: _render_page_image(doc[i], dpi) for i in batch}  # render (1 thread)
+                imgs.clear()                 # free the last pages before these
+                imgs.update((i, _render_page_image(doc[i], dpi)) for i in batch)  # (1 thread)
                 for i, lines in zip(batch, ex.map(
                         lambda i: _ocr_image_lines(engine, *imgs[i], report=report),
                         batch)):
@@ -2218,14 +2532,16 @@ def _ocr_pages_concurrent(src: Path, indices: list[int],
         # finish the remaining pages one at a time instead of failing the file.
         log.warning("OCR ran low on memory with %d workers; continuing serially", workers)
         report("Low on memory — continuing OCR one page at a time.")
-        doc.close()
-        return _serial([i for i in indices if i not in results], results)
+    else:
+        return results
     finally:
+        imgs.clear()                         # the pages that filled the memory
         try:
             doc.close()
         except Exception:
             pass
-    return results
+    # Out here, not in the handler: the error it holds keeps a page's pixels alive.
+    return _serial([i for i in indices if i not in results], results)
 
 
 def _is_out_of_memory(exc: BaseException) -> bool:
@@ -2617,6 +2933,20 @@ def word_to_pdf(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pat
 _office_lock = threading.Lock()
 
 
+def _lo_run(args: list, src: Path, profile: Path):
+    """Run LibreOffice on *src*, which gets 5 minutes and 5 s more per MB: a
+    500 MB spreadsheet needs far longer than 5 minutes, but a hang has to end.
+    Its temporary files go into its *profile* folder: ended early, it leaves them."""
+    temp = profile / "temp"
+    temp.mkdir()
+    limit = 300 + 5 * ((src.stat().st_size if src.exists() else 0) >> 20)
+    try:
+        return run_subprocess(args, timeout=limit, temp=temp)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"it hadn't finished after {limit // 60} minutes. Try splitting "
+                           "the file into smaller ones") from None
+
+
 def _run_libreoffice(soffice: str, src: Path, out_dir: Path, final: Path,
                      report: Report, label: str = "LibreOffice") -> None:
     import shutil
@@ -2625,7 +2955,7 @@ def _run_libreoffice(soffice: str, src: Path, out_dir: Path, final: Path,
     import os
 
     report(f"{label} converting to PDF…")
-    profile = tempfile.mkdtemp(prefix="mico360_lo_")
+    profile = Path(tempfile.mkdtemp(prefix="mico360_lo_"))
     # LibreOffice always writes "<outdir>/<stem>.pdf" and silently overwrites an
     # existing file of that name. Point it at a PRIVATE staging folder — never
     # the real output folder — so a user's existing report.pdf (or an earlier
@@ -2636,24 +2966,25 @@ def _run_libreoffice(soffice: str, src: Path, out_dir: Path, final: Path,
     except OSError:
         stage = tempfile.mkdtemp(prefix="mico360_lo_out_")
     args = [soffice, "--headless", "--norestore", "--invisible", "--nodefault",
-            "--nolockcheck", f"-env:UserInstallation={Path(profile).as_uri()}",
+            "--nolockcheck", f"-env:UserInstallation={profile.as_uri()}",
             "--convert-to", "pdf", "--outdir", stage, str(src)]
     try:
         with _office_lock:
-            proc = run_subprocess(args, timeout=300)
+            proc = _lo_run(args, src, profile)
         produced = Path(stage) / f"{src.stem}.pdf"
         if (proc.returncode != 0 or not produced.exists()
                 or produced.stat().st_size == 0):
-            raise RuntimeError((proc.stderr or proc.stdout or "no output")
-                               .strip()[:200])
+            # stdout only repeats the command: a crash or a lack of memory says nothing.
+            raise RuntimeError((proc.stderr or "").strip()[:200]
+                               or "it stopped without writing a PDF")
         # `final` is our reserved, collision-free name: replace only that file.
         try:
             os.replace(str(produced), str(final))
         except OSError:                       # staging fell back to another drive
             shutil.copyfile(str(produced), str(final))
     finally:
-        shutil.rmtree(profile, ignore_errors=True)
-        shutil.rmtree(stage, ignore_errors=True)
+        remove_folder(profile)
+        remove_folder(Path(stage))
 
 
 def _word_to_pdf_libreoffice(soffice: str, src: Path, out_dir: Path,
@@ -2666,6 +2997,60 @@ _MSO_AUTOMATION_SECURITY_FORCE_DISABLE = 3   # no macros / VBA in opened files
 _WD_ALERTS_NONE = 0
 _WD_DO_NOT_SAVE_CHANGES = 0
 _WD_EXPORT_FORMAT_PDF = 17                   # also wdFormatPDF for SaveAs2
+
+
+class _OfficeProcess:
+    """An Office program with the two methods Cancel needs to end it."""
+
+    def __init__(self, hwnd: int) -> None:
+        import ctypes
+        from ctypes import wintypes
+        pid = wintypes.DWORD()
+        ctypes.windll.user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+        self._k32 = ctypes.WinDLL("kernel32")
+        self._k32.OpenProcess.restype = wintypes.HANDLE
+        # SYNCHRONIZE | PROCESS_TERMINATE
+        self._handle = wintypes.HANDLE(self._k32.OpenProcess(0x100001, False, pid))
+        if not pid.value or not self._handle:
+            raise OSError("no such process")
+
+    def poll(self):
+        return None if self._k32.WaitForSingleObject(self._handle, 0) == 0x102 else 0
+
+    def kill(self) -> None:
+        self._k32.TerminateProcess(self._handle, 1)
+
+    def see_off(self, seconds: int = 30) -> None:
+        """End it if it is still there this long after its work: Office now and
+        then ignores Quit and stays in the background."""
+        self._k32.WaitForSingleObject(self._handle, seconds * 1000)
+        self.kill()                          # does nothing once it has ended
+        self._k32.CloseHandle(self._handle)
+
+
+@contextmanager
+def _endable(app, window):
+    """Let Cancel and closing the app end *app*, a private Office program, while
+    it works: a call into Office can't be interrupted, and a 500 MB spreadsheet
+    keeps Excel busy for many minutes. ``window()`` gives its window handle."""
+    import mico360.core.util as util
+    owner, proc = getattr(util._tls, "owner", None), None
+    try:
+        if app.UserControl is False:         # never one the user opened
+            proc = _OfficeProcess(int(window()))
+    except Exception:
+        log.debug("Office can't be ended early", exc_info=True)
+    if proc is None:
+        yield
+        return
+    register_child(proc, owner)
+    try:
+        if owner is not None and owner.is_set():       # cancelled while it started
+            proc.kill()
+        yield
+    finally:
+        unregister_child(proc)
+        threading.Thread(target=proc.see_off, daemon=True).start()
 
 
 def _word_com_export(win32, src: Path, final: Path) -> None:
@@ -2687,12 +3072,13 @@ def _word_com_export(win32, src: Path, final: Path) -> None:
         doc = app.Documents.Open(str(src.resolve()), ConfirmConversions=False,
                                  ReadOnly=True, AddToRecentFiles=False)
         out = str(final.resolve())
-        try:
-            doc.ExportAsFixedFormat(out, _WD_EXPORT_FORMAT_PDF)
-        except Exception:
-            log.debug("Word: ExportAsFixedFormat failed; trying SaveAs2",
-                      exc_info=True)
-            doc.SaveAs2(out, FileFormat=_WD_EXPORT_FORMAT_PDF)
+        with _endable(app, lambda: doc.ActiveWindow.Hwnd):
+            try:
+                doc.ExportAsFixedFormat(out, _WD_EXPORT_FORMAT_PDF)
+            except Exception:
+                log.debug("Word: ExportAsFixedFormat failed; trying SaveAs2",
+                          exc_info=True)
+                doc.SaveAs2(out, FileFormat=_WD_EXPORT_FORMAT_PDF)
     finally:
         if doc is not None:
             try:
@@ -3101,7 +3487,7 @@ def svg_to_image(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pa
     try:
         doc = fitz.open(str(src))
     except Exception as exc:
-        raise ProcessError(f"Couldn't read the SVG '{src.name}' ({exc}).")
+        raise _cant_read(src, exc)
     try:
         if doc.page_count == 0:
             raise ProcessError(f"'{src.name}' has no drawable content.")
@@ -3248,7 +3634,10 @@ def image_to_svg(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pa
                    or vtracer.convert_file)
         convert(str(work), str(out))
     except Exception as exc:
-        _report_warning(report, f"Tracing failed ({exc}), so the image was embedded "
+        # The tracer reads at most 512 MB of pixels, whatever the PC's memory.
+        why = ("it has too many pixels: at most 134 megapixels can be traced"
+               if "limit exceeded" in str(exc).lower() else exc)
+        _report_warning(report, f"Tracing failed ({why}), so the image was embedded "
                                 "inside the SVG instead.")
         _image_to_svg_embed(src, out)
         report(f"Image → SVG (embedded) → {out.name}")
@@ -3317,20 +3706,90 @@ def _page_count(im) -> int:
         return 1
 
 
-def _read_frames(im, all_frames: bool = True):
+_FRAMES_IN_MEMORY = 512 << 20      # more than this: decode the pages one at a time
+
+
+class _Pages:
+    """The pages of a large multi-page image, decoded one at a time as they are
+    asked for. A list of them all doesn't fit in memory: a 250-page colour scan
+    is a 570 MB file and 8.7 GB of pixels."""
+
+    def __init__(self, im, count: int, report: Report | None = None, steps: tuple = ()):
+        self._im, self._count, self._report, self._steps = im, count, report, steps
+
+    def __len__(self) -> int:
+        return self._count
+
+    def __getitem__(self, i: int):
+        self._im.seek(i)
+        f = _upright(self._im)
+        f = self._im.copy() if f is self._im else f
+        for step in self._steps:
+            f = step(f)
+        return f
+
+    def __iter__(self):
+        return (self[i] for i in range(self._count))
+
+    def mapped(self, step) -> "_Pages":
+        return _Pages(self._im, self._count, self._report, (*self._steps, step))
+
+    def writing(self, i: int) -> None:
+        """Called as page *i* is about to be written: Cancel and progress."""
+        if self._report is not None:
+            _check_cancel(self._report)
+            _progress(self._report, i, self._count)
+
+
+class _RestOfPages:
+    """Pages 2, 3... of a :class:`_Pages` as one multi-frame image, the way
+    Pillow's animated-WebP writer reads its ``append_images``."""
+
+    def __init__(self, pages: _Pages):
+        self._pages, self._now = pages, None
+        self.n_frames = len(pages) - 1
+
+    def seek(self, i: int) -> None:
+        self._now = None                     # free the last page first
+        self._pages.writing(i + 1)
+        self._now = self._pages[i + 1]
+
+    def load(self):
+        return self._now.load()
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self._now, name)
+
+
+def _each_frame(frames, step):
+    """``step(frame)`` for every frame: now for a list, when read for _Pages."""
+    return frames.mapped(step) if isinstance(frames, _Pages) else [step(f) for f in frames]
+
+
+def _read_frames(im, all_frames: bool = True, report: Report | None = None):
     """The pages / frames of *im*, each upright (EXIF orientation applied),
     plus the animation timing ({"duration": [...], "loop": n}) to carry over
     to an animated WebP. With ``all_frames`` False (or a one-page image) only
-    the first one is returned, exactly as before multi-page support."""
+    the first one is returned, exactly as before multi-page support. Many large
+    pages come as a :class:`_Pages`, which reads each one when it is needed."""
     n = _page_count(im) if all_frames else 1
     if n <= 1:
         return [_upright(im)], {}
+    big = n * im.width * im.height * 4 > _FRAMES_IN_MEMORY
     frames, durations = [], []
     for i in range(n):
         im.seek(i)
-        f = _upright(im)
-        frames.append(f if f is not im else im.copy())
+        if big:
+            if (im.format or "").upper() != "TIFF":
+                im.load()                    # WebP fills in the duration on load
+        else:
+            f = _upright(im)
+            frames.append(f if f is not im else im.copy())
         durations.append(im.info.get("duration"))
+    if big:
+        frames = _Pages(im, n, report)
     im.seek(0)
     timing: dict = {}
     if any(durations):
@@ -3382,7 +3841,32 @@ def _fit_render_dpi(page, dpi: int) -> int:
 _A4_LONG_IN = 11.69      # never make an image page longer than A4's long side
 
 
-def _add_image_page(doc, path: Path) -> int:
+def _side_by_side(pages, work, size: int):
+    """``work(page)`` for each of *pages*, in order, a few at a time: Pillow lets
+    other threads run while it compresses. *size* is the memory one page takes."""
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+    free = available_memory_bytes()
+    n = min(4, (os.cpu_count() or 1) // 2,
+            4 if free is None else free // 4 // max(1, size * 3))
+    if n < 2:
+        yield from map(work, pages)
+        return
+    with ThreadPoolExecutor(n) as pool:
+        waiting = deque()
+        try:
+            for page in pages:
+                waiting.append(pool.submit(work, page))
+                if len(waiting) >= n:
+                    yield waiting.popleft().result()
+            while waiting:
+                yield waiting.popleft().result()
+        finally:
+            for job in waiting:
+                job.cancel()
+
+
+def _add_image_page(doc, path: Path, report: Report | None = None) -> int:
     """Append an image to a PyMuPDF document: one page, or one page per page /
     frame of a multi-page TIFF or animated WebP. Returns the pages added.
 
@@ -3415,9 +3899,20 @@ def _add_image_page(doc, path: Path) -> int:
         fmt = (raw.format or "").upper()
         n = _page_count(raw)
         if n > 1:
-            for i in range(n):
-                raw.seek(i)
-                _insert(*_encoded(raw, fmt), _image_dpi(raw) or dpi)
+            def _pages():
+                for i in range(n):
+                    if report is not None:
+                        _check_cancel(report)
+                        _progress_frac(report, 0.9 * i / n)      # then the saving
+                    raw.seek(i)
+                    page = _upright(raw)         # needs the file's own tags
+                    yield (raw.copy() if page is raw else page), _image_dpi(raw) or dpi
+
+            with closing(_side_by_side(
+                    _pages(), lambda p: (*_encoded(p[0], fmt), p[1]),
+                    raw.width * raw.height * 4)) as done:
+                for page in done:
+                    _insert(*page)
             return n
         w, h = raw.size
         if fmt == "JPEG" and _exif_orientation(raw) in (None, 1) \
@@ -3447,14 +3942,14 @@ def image_to_pdf(srcs: list[Path], out_dir: Path, opt: dict, report: Report) -> 
             for j, p in enumerate(paths):
                 _check_cancel(report)
                 try:
-                    _add_image_page(doc, p)
+                    _add_image_page(doc, p, report if len(paths) == 1 else None)
                 except ProcessError:
                     raise
                 except Exception as exc:
-                    raise ProcessError(f"Couldn't read '{p.name}' as an image ({exc}).")
+                    raise _cant_read(p, exc)
                 if len(paths) > 1:
                     _progress(report, j + 1, len(paths))
-            doc.save(str(out), garbage=3, deflate=True)
+            _save_pdf(doc, out, garbage=3, deflate=True)
         finally:
             doc.close()
 
@@ -3502,7 +3997,17 @@ def _visible_rgba(im):
 
 def _same_pixels(fa, fb) -> bool:
     """Every channel of every pixel matches — colour AND alpha (Pillow 12's
-    ``getbbox()`` on a difference image looks at alpha only for RGBA/LA)."""
+    ``getbbox()`` on a difference image looks at alpha only for RGBA/LA).
+    Compared a strip at a time: whole copies of a 177-megapixel image took 5 GB."""
+    if fa.size != fb.size:
+        return False
+    w, h = fa.size
+    step = max(1, 4_000_000 // max(1, w))
+    return all(_same_strip(fa.crop(box), fb.crop(box)) for box in (
+        (0, y, w, min(h, y + step)) for y in range(0, h, step)))
+
+
+def _same_strip(fa, fb) -> bool:
     alpha_or_palette = {"RGBA", "LA", "PA", "P", "RGBa", "La"}
     if fa.mode == fb.mode and fa.mode not in alpha_or_palette:
         return fa.tobytes() == fb.tobytes()          # 16-bit, I, F, RGB, L, CMYK…
@@ -3537,10 +4042,9 @@ def verify_image_identical(src_path, out_path) -> bool:
         for i in range(na):
             a.seek(i)
             b.seek(i)
-            fa, fb = a.copy(), b.copy()
-            if fa.size != fb.size:
-                return False
-            if not _same_pixels(fa, fb):
+            a.load()
+            b.load()
+            if not _same_pixels(a, b):
                 return False
             if na > 1 and (a.info.get("duration") or 0) != (b.info.get("duration") or 0):
                 return False                # animation timing changed
@@ -3682,14 +4186,16 @@ def image_compress(src: Path, out_dir: Path, opt: dict, report: Report) -> list[
     # one-image format the log says which page was kept.
     icc = im.info.get("icc_profile")
     pages = _page_count(im)
-    frames, timing = _read_frames(im, ext == ".webp")
+    frames, timing = _read_frames(im, ext == ".webp", report)
     im = frames[0]
 
     # Optional downscale
     if max_dim and max(im.size) > max_dim:
-        frames = [f.resize((max(1, int(f.width * r)), max(1, int(f.height * r))),
-                           Image.LANCZOS)
-                  for f in frames for r in (max_dim / max(f.size),)]
+        def _smaller(f):
+            r = max_dim / max(f.size)
+            return f.resize((max(1, int(f.width * r)), max(1, int(f.height * r))),
+                            Image.LANCZOS)
+        frames = _each_frame(frames, _smaller)
         im = frames[0]
         report(f"Resized to {im.width}x{im.height}")
 
@@ -3716,8 +4222,9 @@ def image_compress(src: Path, out_dir: Path, opt: dict, report: Report) -> list[
     # Keep the colour profile when it fits the pixels as saved; otherwise (e.g.
     # a CMYK photo saved as PNG or JPEG) convert the pixels to sRGB instead of
     # failing or tagging RGB pixels with a CMYK profile.
-    managed = [_colour_managed(f, ext.lstrip("."), icc) for f in frames]
-    frames, icc = [m[0] for m in managed], managed[0][1]
+    source_icc, fmt = icc, ext.lstrip(".")
+    icc = _colour_managed(frames[0], fmt, source_icc)[1]
+    frames = _each_frame(frames, lambda f: _colour_managed(f, fmt, source_icc)[0])
     im = frames[0]
     save_kwargs: dict = {}
     if ext in (".jpg", ".jpeg"):
@@ -3732,9 +4239,10 @@ def image_compress(src: Path, out_dir: Path, opt: dict, report: Report) -> list[
     if icc:
         save_kwargs["icc_profile"] = icc      # keep colours accurate
     if len(frames) > 1:                       # animated / multi-page WebP
-        save_kwargs.update(save_all=True, append_images=frames[1:],
+        save_kwargs.update(save_all=True, append_images=_other_frames(frames),
                            **_webp_timing(timing))
-    im.save(out, **save_kwargs)
+    with _webp_page_sizes():
+        im.save(out, **save_kwargs)
 
     after = out.stat().st_size
     report(f"{human_size(before)} → {human_size(after)} ({size_change(before, after)})")
@@ -3743,20 +4251,39 @@ def image_compress(src: Path, out_dir: Path, opt: dict, report: Report) -> list[
     return [out]
 
 
+@contextmanager
+def _webp_page_sizes():
+    """Say what is wrong when the pages don't fit in one WebP, instead of the
+    library's "ERROR adding frame: Invalid frame dimensions."."""
+    try:
+        yield
+    except RuntimeError as exc:
+        if "frame dimensions" not in str(exc):
+            raise
+        raise ProcessError("The pages of this image have different sizes, which a WebP "
+                           "file can't hold. Choose TIFF, or use Image → PDF.") from exc
+
+
+def _other_frames(frames) -> list:
+    """Every frame but the first, for a writer's ``append_images``."""
+    return [_RestOfPages(frames)] if isinstance(frames, _Pages) else frames[1:]
+
+
 def _encode_image(im, ext: str, quality: int, timing: dict | None = None) -> bytes:
     """Encode *im* to *ext* at *quality* in memory and return the bytes. *im*
     may be a list of frames, saved as one animated / multi-page WebP."""
     import io
 
-    frames = im if isinstance(im, list) else [im]
+    frames = im if isinstance(im, (list, _Pages)) else [im]
     buf = io.BytesIO()
     work = frames[0]
     if ext in (".jpg", ".jpeg"):
         work = _flatten_rgb(work)       # transparency → white, not black
         work.save(buf, "JPEG", quality=quality, optimize=True, progressive=True)
     elif ext == ".webp" and len(frames) > 1:
-        work.save(buf, "WEBP", quality=quality, method=6, save_all=True,
-                  append_images=frames[1:], **_webp_timing(timing))
+        with _webp_page_sizes():
+            work.save(buf, "WEBP", quality=quality, method=6, save_all=True,
+                      append_images=_other_frames(frames), **_webp_timing(timing))
     elif ext == ".webp":
         work.save(buf, "WEBP", quality=quality, method=6)
     else:  # pragma: no cover - target only uses lossy formats
@@ -3778,7 +4305,7 @@ def _image_compress_to_target(im, out: Path, ext: str, target_bytes: int,
     ``(bytes written, (width, height))``."""
     from PIL import Image
 
-    frames = im if isinstance(im, list) else [im]
+    frames = im if isinstance(im, (list, _Pages)) else [im]
     w0, h0 = frames[0].size
     report(f"Targeting <= {human_size(target_bytes)} (auto-selecting quality)…")
     steps, s = 1, 0.8                         # attempts: 1.0, 0.8, 0.64 … to the floor
@@ -3790,9 +4317,8 @@ def _image_compress_to_target(im, out: Path, ext: str, target_bytes: int,
     for attempt in range(steps):
         _check_cancel(report)
         _progress(report, attempt, steps)
-        work = frames if scale == 1.0 else [f.resize(
-            (max(1, int(f.width * scale)), max(1, int(f.height * scale))),
-            Image.LANCZOS) for f in frames]
+        work = frames if scale == 1.0 else _each_frame(frames, lambda f, k=scale: f.resize(
+            (max(1, int(f.width * k)), max(1, int(f.height * k))), Image.LANCZOS))
         size = work[0].size
         tried: dict[int, bytes] = {}
 
@@ -3829,9 +4355,8 @@ def _image_compress_to_target(im, out: Path, ext: str, target_bytes: int,
 # v5.4 — dedicated page tools, page numbers, sign, metadata, searchable OCR
 # =========================================================================
 def _open_reader(src: Path):
-    from pypdf import PdfReader
     try:
-        reader = PdfReader(str(src))
+        reader = _pdf_reader(src)
         return reader, len(reader.pages)
     except Exception as exc:
         raise _unreadable_pdf(src, exc)
@@ -3909,7 +4434,7 @@ def pdf_page_numbers(src: Path, out_dir: Path, opt: dict, report: Report) -> lis
     try:
         doc = open_pdf(src)
     except Exception as exc:
-        raise ProcessError(f"Couldn't open '{src.name}' ({exc}).")
+        raise _cant_read(src, exc, "open")
     try:
         # "n / N": N is the last number printed, so numbering that starts at
         # 5 on a 6-page PDF reads 5 / 10 … 10 / 10, not 5 / 6 … 10 / 6.
@@ -3938,7 +4463,7 @@ def pdf_page_numbers(src: Path, out_dir: Path, opt: dict, report: Report) -> lis
         out = build_output_path(src, out_dir, ".pdf", name_suffix="_numbered",
                                 overwrite=opt.get("overwrite", False),
                                 numbered=opt.get("same_as_source", False))
-        doc.save(str(out), garbage=3, deflate=True)
+        _save_pdf(doc, out, garbage=3, deflate=True)
     finally:
         doc.close()
     report(f"Numbered {total} page(s) → {out.name}")
@@ -3963,7 +4488,7 @@ def pdf_sign(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Path]:
     try:
         doc = open_pdf(src)
     except Exception as exc:
-        raise ProcessError(f"Couldn't open '{src.name}' ({exc}).")
+        raise _cant_read(src, exc, "open")
     try:
         import io
 
@@ -4001,7 +4526,7 @@ def pdf_sign(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Path]:
         out = build_output_path(src, out_dir, ".pdf", name_suffix="_signed",
                                 overwrite=opt.get("overwrite", False),
                                 numbered=opt.get("same_as_source", False))
-        doc.save(str(out), garbage=3, deflate=True)
+        _save_pdf(doc, out, garbage=3, deflate=True)
     finally:
         doc.close()
     report(f"Signed → {out.name}")
@@ -4287,7 +4812,7 @@ def pdf_metadata(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pa
     try:
         writer = PdfWriter(clone_from=reader)   # preserve the whole document
     except Exception as exc:
-        raise ProcessError(f"Couldn't open '{src.name}' ({exc}).")
+        raise _cant_read(src, exc, "open")
     root = writer._root_object
 
     out = build_output_path(src, out_dir, ".pdf", name_suffix="_metadata",
@@ -4654,7 +5179,7 @@ def _image_file_to_pdf(src: Path, dest: Path, report: Report) -> int:
                     dpi = im.info.get("dpi")
                     f.save(fp, "PNG", **({"dpi": dpi} if dpi else {}))
                     _add_image_page(doc, fp)
-        doc.save(str(dest), garbage=3, deflate=True)
+        _save_pdf(doc, dest, garbage=3, deflate=True)
         return doc.page_count
     finally:
         doc.close()
@@ -4694,7 +5219,7 @@ def _pdf_ocr_run(src: Path, orig: Path, out_dir: Path, opt: dict,
     try:
         doc = open_pdf(src)
     except Exception as exc:
-        raise ProcessError(f"Couldn't open '{src.name}' ({exc}).")
+        raise _cant_read(src, exc, "open")
     try:
         redo = bool(opt.get("ocr_redo"))
         todo, replaced = [], 0
@@ -4810,7 +5335,7 @@ def _pdf_ocr_run(src: Path, orig: Path, out_dir: Path, opt: dict,
         out = build_output_path(orig, out_dir, ".pdf", name_suffix="_searchable",
                                 overwrite=opt.get("overwrite", False),
                                 numbered=opt.get("same_as_source", False))
-        doc.save(str(out), garbage=3, deflate=True)
+        _save_pdf(doc, out, garbage=3, deflate=True)
     finally:
         doc.close()
     report(f"Added a searchable text layer ({added} snippets) → {out.name}")
@@ -4881,10 +5406,33 @@ def _xl_append_text(ws, values) -> None:
     '=' as a formula, so PDF text such as "=1+1" or "=HYPERLINK(...)" would be
     run by Excel; keep those cells as plain text (with Excel's quote prefix)."""
     ws.append(values)
+    # (Finding the last row means looking at every cell so far: only when needed.)
+    if not any(isinstance(v, str) and v.startswith("=") for v in values):
+        return
     for cell in ws[ws.max_row]:
         if isinstance(cell.value, str) and cell.value.startswith("="):
             cell.data_type = "s"
             cell.quotePrefix = True
+
+
+def _tables_on_pages(src: Path, pages):
+    """The tables of each of *pages* (for isolate.map_pages)."""
+    import pdfplumber
+    with pdfplumber.open(str(src)) as pdf:
+        for i in pages:
+            page = pdf.pages[i]
+            yield page.extract_tables() or []
+            page.close()                     # else every page read stays in memory
+
+
+def _lines_on_pages(src: Path, pages):
+    """The text lines of each of *pages* (for isolate.map_pages)."""
+    import pdfplumber
+    with pdfplumber.open(str(src)) as pdf:
+        for i in pages:
+            page = pdf.pages[i]
+            yield (page.extract_text() or "").splitlines()
+            page.close()
 
 
 def pdf_to_excel(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Path]:
@@ -4893,6 +5441,8 @@ def pdf_to_excel(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pa
     import pdfplumber
     from openpyxl import Workbook
 
+    from mico360.core.isolate import map_pages
+
     out = build_output_path(src, out_dir, ".xlsx", overwrite=opt.get("overwrite", False),
                             numbered=opt.get("same_as_source", False))
     wb = Workbook()
@@ -4900,24 +5450,29 @@ def pdf_to_excel(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pa
     tables_found = 0
     try:
         with pdfplumber.open(str(src)) as pdf:
-            total = len(pdf.pages) or 1
-            for pi, page in enumerate(pdf.pages):
+            total = len(pdf.pages)
+        with closing(map_pages(_tables_on_pages, src, total, report)) as found:
+            for pi, tables in enumerate(found):
                 _check_cancel(report)
                 report(f"Scanning page {pi + 1}/{total} for tables…")
-                for ti, table in enumerate(page.extract_tables() or []):
+                for ti, table in enumerate(tables):
                     ws = wb.create_sheet(_sanitize_sheet(f"P{pi + 1}_T{ti + 1}"))
                     for row in table:
                         _xl_append_text(ws, [("" if c is None else str(c)) for c in row])
                     tables_found += 1
                 _progress(report, pi + 1, total)
-            if not tables_found:
-                report("No tables detected — exporting page text instead.")
-                for pi, page in enumerate(pdf.pages):
+        if not tables_found:
+            report("No tables detected — exporting page text instead.")
+            with closing(map_pages(_lines_on_pages, src, total, report)) as found:
+                for pi, lines in enumerate(found):
+                    _check_cancel(report)
                     ws = wb.create_sheet(_sanitize_sheet(f"Page {pi + 1}"))
-                    for line in (page.extract_text() or "").splitlines():
+                    for line in lines:
                         _xl_append_text(ws, [line])
+    except ProcessError:
+        raise
     except Exception as exc:
-        raise ProcessError(f"Couldn't read '{src.name}' ({exc}).")
+        raise _cant_read(src, exc, "read")
     if not wb.sheetnames:
         wb.create_sheet("Empty")
     wb.save(str(out))
@@ -4939,7 +5494,7 @@ def _office_com_to_pdf(app_name: str, src: Path, final: Path) -> bool:
         return False
     import pythoncom
     pythoncom.CoInitialize()
-    app = None
+    app = wb = pres = None
     try:
         with _office_lock:          # serialise COM Office automation
             app = win32.DispatchEx(app_name)
@@ -4954,9 +5509,10 @@ def _office_com_to_pdf(app_name: str, src: Path, final: Path) -> bool:
                 app.AutomationSecurity = _MSO_AUTOMATION_SECURITY_FORCE_DISABLE
                 app.EnableEvents = False             # no Workbook_Open & co.
                 app.AskToUpdateLinks = False
-                wb = app.Workbooks.Open(src_s, UpdateLinks=0, ReadOnly=True)
-                wb.ExportAsFixedFormat(0, final_s)   # 0 = xlTypePDF
-                wb.Close(False)
+                with _endable(app, lambda: app.Hwnd):
+                    wb = app.Workbooks.Open(src_s, UpdateLinks=0, ReadOnly=True)
+                    wb.ExportAsFixedFormat(0, final_s)   # 0 = xlTypePDF
+                    wb.Close(False)
             else:  # PowerPoint
                 app.AutomationSecurity = _MSO_AUTOMATION_SECURITY_FORCE_DISABLE
                 pres = app.Presentations.Open(src_s, ReadOnly=True,
@@ -4970,6 +5526,9 @@ def _office_com_to_pdf(app_name: str, src: Path, final: Path) -> bool:
                 app.Quit()
         except Exception:
             log.debug("Office application did not quit cleanly", exc_info=True)
+        # Let go of Office before COM closes: otherwise it can't tell that we are
+        # done with it, and stays in the background for minutes.
+        app = wb = pres = None
         pythoncom.CoUninitialize()
 
 
@@ -4993,6 +5552,12 @@ def _office_to_pdf(src: Path, out_dir: Path, opt: dict, report: Report,
             return [final]
     except Exception as exc:  # noqa: BLE001
         errors.append(f"MS Office: {exc}")
+    _check_cancel(report)
+    if soffice:
+        raise ProcessError(
+            f"'{src.name}' couldn't be converted to PDF. It may be too large for this "
+            "computer's memory, or damaged: try splitting it into smaller files.\n"
+            f"Details: {'; '.join(errors)}")
     raise ProcessError(
         "Converting to PDF needs LibreOffice (recommended) or Microsoft Office. "
         "Install LibreOffice or set its path in Settings → External tools."
@@ -5000,7 +5565,35 @@ def _office_to_pdf(src: Path, out_dir: Path, opt: dict, report: Report,
 
 
 def excel_to_pdf(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Path]:
-    return _office_to_pdf(src, out_dir, opt, report, "Excel.Application")
+    outs = _office_to_pdf(src, out_dir, opt, report, "Excel.Application")
+    if src.suffix.lower() == ".csv":
+        rows = _csv_rows(src)
+        if rows > _SHEET_ROWS:
+            _report_warning(report, f"Only the first {_SHEET_ROWS:,} of the {rows:,} rows are in the "
+                                    "PDF: a spreadsheet can't hold more. Split the file to get them all.")
+    return outs
+
+
+# LibreOffice and Excel both drop the rows of a longer CSV without a word.
+_SHEET_ROWS = 1_048_576
+
+
+def _csv_rows(src: Path) -> int:
+    """How many rows a CSV file has; its number of lines, which is quick to
+    count, if that already fits a sheet."""
+    lines = 1
+    with open(src, "rb") as f:
+        while chunk := f.read(1 << 20):
+            lines += chunk.count(b"\n")
+    if lines <= _SHEET_ROWS:
+        return lines
+    import csv
+    csv.field_size_limit(1 << 30)
+    try:
+        with open(src, encoding="utf-8-sig", errors="replace", newline="") as f:
+            return sum(1 for _ in csv.reader(f))
+    except csv.Error:
+        return lines
 
 
 def pptx_to_pdf(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Path]:
@@ -5062,9 +5655,9 @@ def _lo_convert_to(soffice: str, src: Path, to_ext: str) -> Path:
     try:
         try:
             with _office_lock:
-                proc = run_subprocess(args, timeout=300)
+                proc = _lo_run(args, src, profile)
         finally:
-            shutil.rmtree(profile, ignore_errors=True)
+            remove_folder(profile)
         produced = tmpdir / f"{src.stem}.{to_ext}"
         if proc.returncode != 0 or not is_nonempty(produced):
             raise RuntimeError((proc.stderr or proc.stdout or "no output").strip()[:200])
@@ -5253,7 +5846,7 @@ def word_to_md(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Path
             work = _lo_convert_to_docx(soffice, src)
             cleanup = work.parent
         except Exception as exc:
-            raise ProcessError(f"Couldn't read '{src.name}' ({exc}).")
+            raise _cant_read(src, exc, "read")
 
     try:
         report("Converting to Markdown…")
@@ -5289,21 +5882,28 @@ def word_to_md(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Path
     return [out]
 
 
-def _grid_to_md(rows: list[list[str]]) -> str:
-    """Render a 2-D grid of cell strings as a GitHub-flavoured Markdown table
-    (first row = header)."""
+def _grid_to_md(rows, report: Report | None = None) -> str:
+    """Render rows of cell strings (a list, or any iterable of them) as a
+    GitHub-flavoured Markdown table (first row = header). Each row is turned
+    into its line as it is read: a list of every cell of a 500 MB spreadsheet
+    needs well over 6 GB."""
     import re
-    # A line break inside a cell would end the table row: fold it to a space.
-    rows = [[re.sub(r"\s*[\r\n]+\s*", " ", c or "") for c in r] for r in rows]
-    rows = [r for r in rows if any((c or "").strip() for c in r)]
-    if not rows:
+    lines: list[str] = []
+    counts: list[int] = []
+    for i, r in enumerate(rows):
+        if report is not None and i % 5000 == 0:
+            _check_cancel(report)
+        # A line break inside a cell would end the table row: fold it to a space.
+        cells = [re.sub(r"\s*[\r\n]+\s*", " ", c or "") if c else "" for c in r]
+        if any(c.strip() for c in cells):
+            lines.append(" | ".join(_md_escape(c) for c in cells))
+            counts.append(len(cells))
+    if not lines:
         return ""
-    ncol = max(len(r) for r in rows)
-    rows = [list(r) + [""] * (ncol - len(r)) for r in rows]
-    lines = ["| " + " | ".join(_md_escape(c) for c in rows[0]) + " |",
-             "| " + " | ".join(["---"] * ncol) + " |"]
-    for r in rows[1:]:
-        lines.append("| " + " | ".join(_md_escape(c) for c in r) + " |")
+    ncol = max(counts)
+    for i, n in enumerate(counts):           # pad short rows to the widest
+        lines[i] = "| " + lines[i] + " | " * (ncol - n) + " |"
+    lines.insert(1, "| " + " | ".join(["---"] * ncol) + " |")
     return "\n".join(lines)
 
 
@@ -5312,10 +5912,10 @@ def _excel_to_markdown(src: Path, report: Report) -> str:
     ext = src.suffix.lower()
     if ext == ".csv":
         import csv
+        csv.field_size_limit(1 << 30)        # else a cell of over 128 KB is an error
         with src.open("r", encoding="utf-8", errors="replace", newline="") as f:
-            rows = [[("" if c is None else str(c)) for c in row]
-                    for row in csv.reader(f)]
-        return f"# {src.stem}\n\n{_grid_to_md(rows)}\n"
+            table = _grid_to_md(csv.reader(f), report)
+        return f"# {src.stem}\n\n{table}\n"
 
     work, cleanup = src, None
     if ext != ".xlsx":
@@ -5329,15 +5929,14 @@ def _excel_to_markdown(src: Path, report: Report) -> str:
             work = _lo_convert_to(soffice, src, "xlsx")
             cleanup = work.parent
         except Exception as exc:
-            raise ProcessError(f"Couldn't read '{src.name}' ({exc}).")
+            raise _cant_read(src, exc, "read")
     try:
         from openpyxl import load_workbook
         wb = load_workbook(str(work), read_only=True, data_only=True)
         parts: list[str] = [f"# {src.stem}"]
         for ws in wb.worksheets:
-            rows = [["" if c is None else str(c) for c in row]
-                    for row in ws.iter_rows(values_only=True)]
-            table = _grid_to_md(rows)
+            table = _grid_to_md((["" if c is None else str(c) for c in row]
+                                 for row in ws.iter_rows(values_only=True)), report)
             parts.append(f"## {ws.title}\n\n{table}" if table else f"## {ws.title}\n\n_(empty)_")
         wb.close()
         return "\n\n".join(parts).strip() + "\n"
@@ -5362,7 +5961,7 @@ def _pptx_to_markdown(src: Path, report: Report) -> str:
             work = _lo_convert_to(soffice, src, "pptx")
             cleanup = work.parent
         except Exception as exc:
-            raise ProcessError(f"Couldn't read '{src.name}' ({exc}).")
+            raise _cant_read(src, exc, "read")
     try:
         from pptx import Presentation
         from pptx.shapes.group import GroupShape
@@ -5416,19 +6015,12 @@ def _pptx_to_markdown(src: Path, report: Report) -> str:
             shutil.rmtree(cleanup, ignore_errors=True)
 
 
-def _pdf_to_markdown(src: Path, report: Report) -> str:
-    """PDF → Markdown: page text as paragraphs, with detected tables rendered as
-    Markdown tables. Image-only (scanned) pages are flagged so the user knows to
-    OCR them first."""
-    parts: list[str] = [f"# {src.stem}"]
+def _markdown_of_pages(src: Path, pages):
+    """The Markdown parts of each of *pages* (for isolate.map_pages)."""
     doc = open_pdf(src)
     try:
-        multi = doc.page_count > 1
-        for i in range(doc.page_count):
-            _check_cancel(report)
-            page = doc[i]
-            if multi:
-                parts.append(f"## Page {i + 1}")
+        for i in pages:
+            page, parts = doc[i], []
             tables_md: list[str] = []
             try:                                  # PyMuPDF table detection (best-effort)
                 for tab in page.find_tables().tables:
@@ -5447,10 +6039,27 @@ def _pdf_to_markdown(src: Path, report: Report) -> str:
             elif not tables_md:
                 parts.append("_(no selectable text — this page looks scanned; run "
                              "Searchable PDF (OCR) on it first.)_")
-            parts.extend(tables_md)
-            _progress(report, i + 1, doc.page_count)
+            yield parts + tables_md
     finally:
         doc.close()
+
+
+def _pdf_to_markdown(src: Path, report: Report) -> str:
+    """PDF → Markdown: page text as paragraphs, with detected tables rendered as
+    Markdown tables. Image-only (scanned) pages are flagged so the user knows to
+    OCR them first."""
+    from mico360.core.isolate import map_pages
+    parts: list[str] = [f"# {src.stem}"]
+    doc = open_pdf(src)
+    count = doc.page_count
+    doc.close()
+    with closing(map_pages(_markdown_of_pages, src, count, report)) as found:
+        for i, page_parts in enumerate(found):
+            _check_cancel(report)
+            if count > 1:
+                parts.append(f"## Page {i + 1}")
+            parts.extend(page_parts)
+            _progress(report, i + 1, count)
     return "\n\n".join(parts).strip() + "\n"
 
 
@@ -5606,7 +6215,7 @@ def _webp_timing(timing: dict | None) -> dict:
     return timing
 
 
-def _save_image_frames(frames: list, out: Path, fmt: str, quality: int = 90,
+def _save_image_frames(frames, out: Path, fmt: str, quality: int = 90,
                        timing: dict | None = None, icc: bytes | None = None) -> None:
     """Save one image, or several pages / frames as a multi-page TIFF or an
     animated WebP (frame durations and loop carried over). ``icc`` is the
@@ -5618,15 +6227,34 @@ def _save_image_frames(frames: list, out: Path, fmt: str, quality: int = 90,
     if len(frames) == 1 or fmt not in _MULTI_PAGE_FMTS:
         _save_image(frames[0], out, fmt, quality, icc=icc or b"")
         return
-    managed = [_colour_managed(f, fmt, icc) for f in frames]
-    frames = [f for f, _ in managed]
-    keep = managed[0][1]
+    keep = _colour_managed(frames[0], fmt, icc)[1]
+    frames = _each_frame(frames, lambda f: _colour_managed(f, fmt, icc)[0])
     extra = {"icc_profile": keep} if keep else {}
     if fmt == "webp":
-        frames[0].save(out, "WEBP", quality=quality, method=6, save_all=True,
-                       append_images=frames[1:], **_webp_timing(timing), **extra)
+        with _webp_page_sizes():
+            frames[0].save(out, "WEBP", quality=quality, method=6, save_all=True,
+                           append_images=_other_frames(frames),
+                           **_webp_timing(timing), **extra)
+    elif isinstance(frames, _Pages):
+        _save_tiff_pages(frames, out, extra)
     else:
         frames[0].save(out, "TIFF", save_all=True, append_images=frames[1:], **extra)
+
+
+def _save_tiff_pages(pages: _Pages, out: Path, extra: dict) -> None:
+    """Write a multi-page TIFF one page at a time. Pages that would be stored
+    uncompressed are deflated (lossless): a classic TIFF can't pass 4 GB, which
+    120 colour pages at 300 dpi would."""
+    from PIL.TiffImagePlugin import AppendingTiffWriter
+    with AppendingTiffWriter(str(out), True) as tif:
+        for i, page in enumerate(pages):
+            pages.writing(i)
+            how = str(page.info.get("compression") or "raw")
+            pack = {"compression": "tiff_deflate"} if (
+                how == "raw" or (how == "jpeg" and page.mode not in
+                                 ("RGB", "RGBA", "L", "CMYK"))) else {}
+            page.save(tif, "TIFF", **pack, **extra)
+            tif.newFrame()
 
 
 _IMG_EXT = {"jpg": ".jpg", "jpeg": ".jpg", "png": ".png", "webp": ".webp",
@@ -5648,9 +6276,9 @@ def image_resize(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pa
         pages = _page_count(im)
         # phone photos: width/height as displayed; every page of a multi-page
         # TIFF / animated WebP when the output keeps them
-        frames, timing = _read_frames(im, ext.lstrip(".") in _MULTI_PAGE_FMTS)
+        frames, timing = _read_frames(im, ext.lstrip(".") in _MULTI_PAGE_FMTS, report)
     except Exception as exc:
-        raise ProcessError(f"Couldn't open '{src.name}' ({exc}).")
+        raise _cant_read(src, exc, "open")
     mode = opt.get("mode", "dimensions")
     if mode == "percent":
         pct = _clampi(opt.get("percent", 50), 1, 1000, 50) / 100.0
@@ -5673,12 +6301,16 @@ def image_resize(src: Path, out_dir: Path, opt: dict, report: Report) -> list[Pa
             return tw, max(1, int(h * tw / w))
         return max(1, int(w * th / h)), th
 
-    sizes = [_new_size(*f.size) for f in frames]
-    for sw, sh in sizes:                   # refuse a giant result before allocating
-        _check_output_pixels(sw, sh, "resized image")
+    def _resized(f):
+        return f.resize(_new_size(*f.size), Image.LANCZOS)
+
+    # Refuse a giant result before allocating (large pages: as each is read).
+    for f in frames[:1] if isinstance(frames, list) and len(frames) == 1 else (
+            frames if isinstance(frames, list) else [frames[0]]):
+        _check_output_pixels(*_new_size(*f.size), "resized image")
     w, h = frames[0].size
-    nw, nh = sizes[0]
-    frames = [f.resize(sz, Image.LANCZOS) for f, sz in zip(frames, sizes)]
+    nw, nh = _new_size(w, h)
+    frames = _each_frame(frames, _resized)
     out = build_output_path(src, out_dir, ext, name_suffix="_resized",
                             overwrite=opt.get("overwrite", False),
                             numbered=opt.get("same_as_source", False))
@@ -5703,9 +6335,9 @@ def image_convert(src: Path, out_dir: Path, opt: dict, report: Report) -> list[P
         im = Image.open(src)
         im.load()
         pages = _page_count(im)
-        frames, timing = _read_frames(im, str(fmt).lower() in _MULTI_PAGE_FMTS)
+        frames, timing = _read_frames(im, str(fmt).lower() in _MULTI_PAGE_FMTS, report)
     except Exception as exc:
-        raise ProcessError(f"Couldn't open '{src.name}' ({exc}).")
+        raise _cant_read(src, exc, "open")
     out = build_output_path(src, out_dir, ext, overwrite=opt.get("overwrite", False),
                             numbered=opt.get("same_as_source", False))
     _save_image_frames(frames, out, fmt, _clampi(opt.get("quality", 90), 5, 100, 90),
@@ -5740,19 +6372,20 @@ def image_watermark(src: Path, out_dir: Path, opt: dict, report: Report) -> list
     try:
         im = Image.open(src)
         pages = _page_count(im)
-        frames, timing = _read_frames(im, ext.lstrip(".") in _MULTI_PAGE_FMTS)
+        frames, timing = _read_frames(im, ext.lstrip(".") in _MULTI_PAGE_FMTS, report)
         icc = im.info.get("icc_profile") or b""
         if icc and _icc_space(icc) != "RGB":
             # A CMYK / grey profile can't describe the RGBA the stamp is drawn
             # in: convert the colours to sRGB first, so they don't shift.
             try:
-                frames = [_to_srgb(f, icc) for f in frames]
+                _to_srgb(frames[0], icc)     # raises here if it can't be done
+                frames = _each_frame(frames, lambda f, profile=icc: _to_srgb(f, profile))
                 icc = b""
             except Exception:
                 log.debug("couldn't colour-manage the watermark source", exc_info=True)
-        frames = [f.convert("RGBA") for f in frames]
+        frames = _each_frame(frames, lambda f: f.convert("RGBA"))
     except Exception as exc:
-        raise ProcessError(f"Couldn't open '{src.name}' ({exc}).")
+        raise _cant_read(src, exc, "open")
     opacity = _clampi(opt.get("opacity", 25), 1, 100, 25) / 100.0
     rotation = _clampi(opt.get("rotation", 30), -180, 180, 30)
 
@@ -5808,13 +6441,12 @@ def image_watermark(src: Path, out_dir: Path, opt: dict, report: Report) -> list
                 tmp = tmp.rotate(rotation, expand=False, resample=Image.BICUBIC)
             return Image.alpha_composite(base, tmp)
 
-    out_frames = []
-    for f in frames:
+    def _stamped(f):
         _check_cancel(report)
         out_img = _stamp(f)
-        if ext in (".jpg", ".jpeg", ".bmp"):
-            out_img = out_img.convert("RGB")
-        out_frames.append(out_img)
+        return out_img.convert("RGB") if ext in (".jpg", ".jpeg", ".bmp") else out_img
+
+    out_frames = _each_frame(frames, _stamped)
     out = build_output_path(src, out_dir, ext if ext in IMAGE_EXTS else ".png",
                             name_suffix="_watermarked",
                             overwrite=opt.get("overwrite", False),

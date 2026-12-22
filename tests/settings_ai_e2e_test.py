@@ -236,7 +236,9 @@ def test_ai_settings(ini: Path) -> None:
         type_into(sp.ai_url, other_url)
         click(sp.btn_ai_test)
         wait_for(lambda: "✗" in status(sp) or "✓" in status(sp), 10)
-        leaked = [a for p, _path, a in Stub.seen if GOOD_KEY in a]
+        # (Saving also refreshes the model list from the key's own server, and on a
+        # busy PC that request can still be under way here.)
+        leaked = [a for p, _path, a in Stub.seen if GOOD_KEY in a and p != port]
         check("the saved key is NOT sent to a different server", not leaked, str(leaked))
         check("…and Settings says that server needs its own key",
               "different ai server" in sp.ai_key_state.text().lower()

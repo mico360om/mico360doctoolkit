@@ -1,0 +1,30 @@
+name: Tests (Windows)
+
+# Runs the test suite on a clean Windows machine. Started by hand only
+# (Actions > Tests (Windows) > Run workflow), so it uses no minutes on its own.
+# The files of 500 MB and more (tests/huge) are too big for these machines: run
+# those on a PC, see README > Testing.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt -c constraints.txt
+
+      - name: Run every suite
+        run: python tests\run_suite.py --jobs 2

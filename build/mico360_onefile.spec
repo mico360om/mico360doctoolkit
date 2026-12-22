@@ -62,6 +62,7 @@ hiddenimports = [
     "mico360.ui.ai_suggest", "mico360.ui.bg",   # AI worker threads (lazy)
     "mico360._build_secrets",   # System AI key (written at build time)
     "mico360.selftest",   # --selftest (post-build check; lazy)
+    "mico360.core.isolate", "mico360.core.preview",   # --worker (helper process; lazy)
     # Lazily imported inside functions — name them so PyInstaller collects them.
     "mico360.shell_integration", "mico360.capabilities", "mico360.ui.icons",
     "mico360.ui.page_organizer",

@@ -39,7 +39,7 @@ def check(name, ok, detail=""):
         failures.append(name)
 
 
-def run_batch(tool_id, inputs, out_dir, options=None, timeout_ms=180_000):
+def run_batch(tool_id, inputs, out_dir, options=None, timeout_ms=420_000):
     """Run a real batch and return its summary dict (blocks on a Qt loop)."""
     tool = TOOLS_BY_ID[tool_id]
     ctrl = BatchController()

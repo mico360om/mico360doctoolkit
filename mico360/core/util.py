@@ -1,10 +1,13 @@
 """Shared helpers for processors: output-path resolution, byte formatting."""
 from __future__ import annotations
 
+import errno
 import os
+import shutil
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 # Output-name allocation runs on multiple QThreadPool workers writing to a shared
@@ -17,6 +20,22 @@ _alloc_lock = threading.Lock()
 
 class ProcessError(Exception):
     """Raised when a processing operation fails for a user-actionable reason."""
+
+
+# In a helper process (core/isolate.py) output names are handed out by the app
+# itself, which tracks them for the whole batch: this then forwards the request.
+_allocator = None
+
+
+def set_allocator(fn) -> None:
+    """Send every output-name request to ``fn(name, args, kwargs)`` instead."""
+    global _allocator
+    _allocator = fn
+
+
+def in_helper() -> bool:
+    """Whether this is a helper process working on one big file."""
+    return _allocator is not None
 
 
 # Office formats that are ZIP packages inside (an older or password-protected
@@ -85,6 +104,33 @@ def tidy_message(message: str, sources=()) -> str:
     return out
 
 
+# How the engines word "out of memory" when it isn't a Python MemoryError.
+_NO_MEMORY = ("bad allocation", "bad_alloc", "malloc of", "malloc (",
+              "calloc (", "realloc (", "std::bad", "cannot allocate memory",
+              "not enough memory")
+
+
+def resource_problem(exc: BaseException, subject: str) -> str:
+    """One plain sentence when *exc* means the computer ran out of memory or disk
+    space, or the image is over the pixel limit; "" for any other error."""
+    text = f"{type(exc).__name__}: {exc}".lower()
+    if isinstance(exc, MemoryError) or any(k in text for k in _NO_MEMORY):
+        return (f"{subject} is too large to process with the memory available. "
+                "Close other apps, or try a lower quality setting.")
+    if (getattr(exc, "errno", None) == errno.ENOSPC
+            or getattr(exc, "winerror", None) in (39, 112)
+            or "no space left" in text or "not enough space on the disk" in text):
+        return (f"The disk filled up while working on {subject}. Free up space or "
+                "pick another output folder, then try again.")
+    if "too large for x265" in text:
+        return (f"{subject} has too many pixels for HEIC, which holds at most 142 "
+                "megapixels. Choose another format, or resize the image first.")
+    if "decompressionbomb" in text or "overly large image" in text \
+            or "could be decompression bomb" in text:
+        return f"{subject} has too many pixels to process safely."
+    return ""
+
+
 def explain_failure(exc: BaseException, sources=()) -> str:
     """A plain-language reason for a known kind of technical failure, or ""
     when the error isn't one we recognise (the caller then reports it as
@@ -104,11 +150,9 @@ def explain_failure(exc: BaseException, sources=()) -> str:
     if isinstance(exc, PermissionError) or "permission denied" in text:
         return (f"{subject} can't be read or written — it is open in another "
                 "program, or you don't have permission for that folder.")
-    if isinstance(exc, MemoryError):
-        return (f"{subject} is too large to process with the memory available. "
-                "Close other apps, or try a lower quality setting.")
-    if "decompressionbomb" in text or "overly large image" in text:
-        return f"{subject} has too many pixels to process safely."
+    why = resource_problem(exc, subject)
+    if why:
+        return why
     # MuPDF's "compression bomb detected": a stream unpacks to far more data
     # than expected. The usual harmless cause is repaired on opening (see
     # core/pdf_open.py); this is for any other kind.
@@ -573,6 +617,8 @@ def unique_path(path: Path, overwrite: bool) -> Path:
     same batch — even with *overwrite* on, such a name gets the ' (n)' variant
     — and an existing file is only really replaced once its unit succeeds.
     """
+    if _allocator is not None:
+        return _allocator("unique_path", (path, overwrite), {})
     path = Path(path)
     stem, suffix, parent = path.stem, path.suffix, path.parent
     guard = getattr(_tls, "guard", None)
@@ -611,6 +657,8 @@ def gil_enabled() -> bool:
 def unique_dir(base: Path) -> Path:
     """Create and return *base* as a fresh directory, or a ' (n)' variant if it
     already exists — so per-source output subfolders never collide."""
+    if _allocator is not None:
+        return _allocator("unique_dir", (base,), {})
     with _alloc_lock:
         try:
             base.mkdir(parents=True, exist_ok=False)
@@ -649,6 +697,9 @@ def build_output_path(
 
     The chosen name is reserved atomically (parallel-worker safe).
     """
+    if _allocator is not None:
+        return _allocator("build_output_path", (src, out_dir, new_suffix), {
+            "name_suffix": name_suffix, "overwrite": overwrite, "numbered": numbered})
     out_dir.mkdir(parents=True, exist_ok=True)
     if numbered:
         with _alloc_lock:
@@ -771,14 +822,16 @@ def _win_mem_status():
 
 
 def available_memory_bytes() -> int | None:
-    """Best-effort *available* physical RAM in bytes (no third-party deps).
+    """Best-effort *available* RAM in bytes (no third-party deps). On Windows
+    never more than the system will still hand out: with other apps' reservations
+    counted, a PC with 45 GB of free RAM could refuse anything over 27 GB.
     None if it can't be determined — notably on macOS, where the OS keeps most
     RAM as reclaimable cache so a cheap "free" reading is misleading; callers
     fall back to :func:`total_memory_bytes` there."""
     try:
         m = _win_mem_status()
         if m is not None:
-            return int(m.ullAvailPhys)
+            return int(min(m.ullAvailPhys, m.ullAvailPageFile))
         names = getattr(os, "sysconf_names", {})
         if "SC_AVPHYS_PAGES" in names and "SC_PAGE_SIZE" in names:   # Linux
             return int(os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"))
@@ -833,9 +886,40 @@ _children: dict = {}
 _children_lock = threading.Lock()
 
 
-def run_subprocess(cmd: list[str], timeout: int = 600,
-                   owner=None) -> subprocess.CompletedProcess:
-    """Run a child process without flashing a console window on Windows.
+def register_child(proc, owner=None) -> None:
+    """Let :func:`terminate_child_processes` stop *proc*, started for *owner*."""
+    with _children_lock:
+        _children[proc] = owner
+
+
+def unregister_child(proc) -> None:
+    with _children_lock:
+        _children.pop(proc, None)
+
+
+def _removed(folder: Path, seconds: float) -> bool:
+    end = time.monotonic() + seconds
+    while True:
+        shutil.rmtree(folder, ignore_errors=True)
+        if not folder.exists():
+            return True
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.05)
+
+
+def remove_folder(folder: Path) -> None:
+    """Delete the *folder* a child process worked in. Windows frees the files of
+    a process that was ended a moment late, so this tries for a second, then
+    goes on in the background."""
+    if not _removed(folder, 1.0):
+        threading.Thread(target=_removed, args=(folder, 60.0), daemon=True).start()
+
+
+def run_subprocess(cmd: list[str], timeout: int = 600, owner=None,
+                   temp: Path | None = None) -> subprocess.CompletedProcess:
+    """Run a child process without flashing a console window on Windows. Its
+    temporary files go to the folder *temp*, if given.
 
     The process is registered under *owner* — by default the batch running on
     this thread (see :func:`begin_reservations`) — for
@@ -855,9 +939,9 @@ def run_subprocess(cmd: list[str], timeout: int = 600,
         text=True,
         creationflags=creationflags,
         startupinfo=startupinfo,
+        env=dict(os.environ, TEMP=str(temp), TMP=str(temp), TMPDIR=str(temp)) if temp else None,
     )
-    with _children_lock:
-        _children[proc] = owner
+    register_child(proc, owner)
     # Cancelled while this helper was being launched: the cancel sweep may
     # already have run, so stop it here rather than let it run to the end.
     is_set = getattr(owner, "is_set", None)
@@ -874,8 +958,7 @@ def run_subprocess(cmd: list[str], timeout: int = 600,
             proc.communicate()
             raise
     finally:
-        with _children_lock:
-            _children.pop(proc, None)
+        unregister_child(proc)
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 

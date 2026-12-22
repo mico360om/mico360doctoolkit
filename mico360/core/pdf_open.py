@@ -14,6 +14,11 @@ drawing.
 reads Flate image data only as far as the image needs, so the check is never
 reached, and the pixels are byte-for-byte the same. The file on disk is not
 touched.
+
+The same check counts the *compressed* bytes of a Flate image. A picture that
+can't be compressed (a noisy photo stored losslessly) comes out slightly larger
+than its pixels, so one of over 100 MB vanished as well: "Compress" then wrote
+a blank page. Such an image is put back as plain, uncompressed data.
 """
 from __future__ import annotations
 
@@ -70,13 +75,20 @@ def repair_overlong_images(doc) -> int:
     only an image of over 64 MB with ASCII85 / ASCIIHex data is unpacked."""
     if not getattr(doc, "is_pdf", False) or getattr(doc, "needs_pass", False):
         return 0
+    if doc.xref_length() > _MANY_OBJECTS and not _may_need_repair(doc.name):
+        return 0
     fixed = 0
     for xref in range(1, doc.xref_length()):
         try:
             data = _overlong_image_data(doc, xref)
+            plain = data is None
+            if plain:
+                data = _incompressible_image_data(doc, xref)
             if data is None:
                 continue
-            doc.update_stream(xref, data)    # Flate-compressed, /Filter set to match
+            doc.update_stream(xref, data, compress=not plain)   # sets /Filter to match
+            if plain:
+                doc.xref_set_key(xref, "Filter", "null")
             doc.xref_set_key(xref, "DecodeParms", "null")
             fixed += 1
             log.info("re-encoded image %d (%d MB) that MuPDF would refuse to unpack",
@@ -84,6 +96,26 @@ def repair_overlong_images(doc) -> int:
         except Exception:                    # one bad object mustn't stop the rest
             log.debug("image %d: repair skipped", xref, exc_info=True)
     return fixed
+
+
+# Asking MuPDF about each object takes ~15 us: 9 s for a drawing of 600,000. With
+# this many, first search the file for the names of the filters concerned.
+_MANY_OBJECTS = 20_000
+
+
+_IMAGE_DICT = re.compile(rb"/Subtype\s*/Image\b")
+
+
+def _may_need_repair(path) -> bool:
+    """Whether the file holds an image at all. (An image's dictionary is always
+    plain text in the file, never inside a compressed object.)"""
+    import mmap
+    try:
+        with open(path, "rb") as fh, \
+                mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            return _IMAGE_DICT.search(data) is not None
+    except (OSError, ValueError, TypeError):
+        return True                          # can't tell: look at every object
 
 
 def _key(doc, xref: int, name: str) -> tuple[str, str]:
@@ -168,6 +200,57 @@ def _overlong_image_data(doc, xref: int) -> bytes | None:
         if data is None or len(data) >= limit:
             return None
     return data if len(data) > allowed else None
+
+
+def _incompressible_image_data(doc, xref: int) -> bytes | None:
+    """The pixels of Flate image *xref* if its compressed data is longer than
+    the pixels themselves and big enough for MuPDF to refuse it, else None."""
+    if _key(doc, xref, "Subtype") != ("name", "/Image"):
+        return None
+    if _NAME.findall(_key(doc, xref, "Filter")[1]) not in (["/FlateDecode"], ["/Fl"]):
+        return None
+    try:
+        w = int(_key(doc, xref, "Width")[1])
+        h = int(_key(doc, xref, "Height")[1])
+        bpc = int(_key(doc, xref, "BitsPerComponent")[1])
+    except ValueError:
+        return None
+    n = _channels(doc, xref)
+    if not n:
+        return None
+    row = (w * n * bpc + 7) // 8
+    need = row * h
+    if not _REPAIR_FROM <= need <= _REPAIR_UP_TO:
+        return None
+    raw = doc.xref_stream_raw(xref)
+    if len(raw) <= need:
+        return None
+    predictor = _key(doc, xref, "DecodeParms/Predictor")
+    if predictor[0] != "int" or int(predictor[1]) < 2:
+        data = _inflate(raw, need)
+        return data if data is not None and len(data) == need else None
+    # A PNG's own data, as "Image to PDF" tools embed it: Pillow undoes the
+    # filter each row starts with.
+    if (int(predictor[1]) < 10 or bpc != 8 or n not in (1, 3)
+            or _key(doc, xref, "DecodeParms/Columns")[1] != str(w)
+            or (n > 1 and _key(doc, xref, "DecodeParms/Colors")[1] != str(n))):
+        return None
+    return _png_pixels(raw, w, h, n)
+
+
+def _png_pixels(idat: bytes, w: int, h: int, n: int) -> bytes | None:
+    import io
+    import struct
+
+    from PIL import Image
+
+    def chunk(kind: bytes, body: bytes) -> bytes:
+        return (struct.pack(">I", len(body)) + kind + body
+                + struct.pack(">I", zlib.crc32(body, zlib.crc32(kind))))
+    head = struct.pack(">IIBBBBB", w, h, 8, 0 if n == 1 else 2, 0, 0, 0)
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+    with Image.open(io.BytesIO(png)) as im:
+        return im.tobytes()
 
 
 def _inflate(data: bytes, limit: int) -> bytes | None:

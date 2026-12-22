@@ -23,6 +23,10 @@
 - Adding a very large folder no longer freezes the window: it is read in the background and you can press Esc to stop.
 - File Properties shows a failure, or a warning, when a property couldn't be changed.
 - Fixed occasional crashes when a tool started its first run.
+- Very large files (tested up to 727 MB) no longer freeze the window, and Cancel stops them at once. If one file can't be done, the app and your other files carry on.
+- Merge, Split, Extract and Protect PDF keep attachments of any size; before, those over 75 MB were left out without a word.
+- Compress PDF keeps very large pictures; before, a page with one picture of over 100 MB could come out blank.
+- CSV → PDF tells you when a file has more rows than a spreadsheet can hold, and PDF → Word names any page it couldn't convert.
 
 **Security improvements**
 - Microsoft Office conversion opens documents read-only with macros turned off, and no longer closes your own Word window.
@@ -35,6 +39,7 @@
 - The File Explorer right-click menu is now called "MICO360 Doc Toolkit", like the app.
 - Turning GPU OCR on or off applies from the next file — no restart needed.
 - The AI connection follows the latest MICO360 AI platform: clearer messages when the server is busy or a limit is reached, and longer waits for OCR clean-up.
+- Long PDFs convert faster to Word, Excel and Markdown, with progress for every page in Word; multi-page TIFF → PDF is faster too.
 - "Re-download engine" really re-downloads the engine, keeping the current one until the new one is ready.
 
 _Windows: the installer updates in place — your settings and favourites are kept. macOS: open the `.dmg` and drag the app to Applications._

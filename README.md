@@ -255,6 +255,8 @@ mico360/
 │   ├── processors.py   # the actual compress/convert/merge/split/OCR logic
 │   ├── pdf_open.py     # opens input PDFs, repairing images MuPDF would refuse
 │   ├── engine.py       # QThreadPool batch controller (multi-threaded)
+│   ├── isolate.py      # works on big files (from 48 MB) in a helper process
+│   ├── preview.py      # pictures for the queue's preview pane
 │   ├── engines.py      # on-demand LibreOffice download
 │   ├── ocr_models.py   # on-demand OCR language packs (pinned + verified)
 │   ├── ai.py, ai_metadata.py, ocr_ai.py   # optional AI client + features
@@ -271,6 +273,7 @@ mico360/
 build/                  # make_icon.py, mico360.spec, installer.iss, build.ps1
 tests/                  # smoke, ui_construct, compression_levels, full_coverage,
                         # functional_ui, responsive
+└── huge/               # worst cases: files of 500 MB and more (run by hand)
 ```
 
 ## Testing
@@ -282,7 +285,23 @@ a **throw-away settings file**, so tests never touch your real
 ```powershell
 python tests\run_suite.py                         # every tests\*_test.py
 python tests\run_suite.py smoke bugfix_2026_09    # just these
+python tests\run_suite.py --jobs 4                # four suites side by side
 ```
+
+**Before a release, also run the worst cases:** every tool on files of 500 MB and more
+(scans, one giant picture, 13,000 pages, 600,000 objects, a 535 MB attachment, Office
+files, SVG…), each with 6 GB of memory at most. A job fails if the app crashes, the window
+is held up for more than 2 s, Cancel takes more than 2 s, the source file changes or
+anything is left behind. It needs Windows, 10 GB of disk space and about 20 minutes:
+
+```powershell
+pip install psutil
+python tests\huge\run_huge.py                     # all 100 jobs
+python tests\huge\run_huge.py scan-* text-to-md   # just these
+```
+
+The built app's own `--selftest` (see above) then proves that its helper process starts,
+which only the built app can show.
 
 Individual suites can still be run directly:
 

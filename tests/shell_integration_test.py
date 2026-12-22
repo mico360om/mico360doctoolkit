@@ -36,11 +36,20 @@ def main() -> int:
     from PySide6.QtWidgets import QApplication
     app = QApplication.instance() or QApplication([])
 
-    def _settle(ms=350):
-        """Run the event loop long enough for the coalescing debounce to fire."""
-        loop = QEventLoop()
-        QTimer.singleShot(ms, loop.quit)
-        loop.exec()
+    def _settle(ms=350, until=lambda: True):
+        """Run the event loop long enough for the coalescing debounce to fire
+        and, on a busy PC, for *until* to come true (10 s at most)."""
+        for _ in range(10_000 // ms):
+            loop = QEventLoop()
+            QTimer.singleShot(ms, loop.quit)
+            loop.exec()
+            if until():
+                break
+
+    def listed(start):
+        """How many files whose names begin with *start* the open tool shows."""
+        return sum(Path(it.path).name.startswith(start)
+                   for it in getattr(w._current_tool_page(), "items", ()))
 
     from mico360.app import parse_cli
     from mico360 import shell_integration as si
@@ -396,7 +405,7 @@ def main() -> int:
         Image.new("RGB", (10, 10), "white").save(str(folder / "ignore.png"))
         (folder / "notes.txt").write_text("skip me")
         w.on_activation(json.dumps({"files": [str(folder)], "tool": "pdf_compress"}))
-        _settle()
+        _settle(until=lambda: listed("doc") >= 4)
         tpf = w._current_tool_page()
         fnames = {Path(it.path).name for it in tpf.items} if tpf else set()
         check("a folder right-click loads every matching file inside it",
@@ -409,7 +418,7 @@ def main() -> int:
         openimg = Path(td) / "openme.png"
         Image.new("RGB", (12, 12), "white").save(str(openimg))
         w.on_activation(json.dumps({"files": [str(openimg)], "tool": None}))
-        _settle()
+        _settle(until=lambda: listed("openme") >= 1)
         tpo = w._current_tool_page()
         check("'Open with' on a file auto-routes and loads it",
               tpo is not None and any(Path(it.path).name == "openme.png"
@@ -422,7 +431,7 @@ def main() -> int:
         for n in range(2):
             d = fitz.open(); d.new_page(); d.save(str(pdir / f"o{n}.pdf")); d.close()
         w.on_activation(json.dumps({"files": [str(pdir)], "tool": None}))
-        _settle()
+        _settle(until=lambda: listed("o") >= 2)
         tpo2 = w._current_tool_page()
         onames = {Path(it.path).name for it in tpo2.items} if tpo2 else set()
         check("'Open with' on a folder routes by its contents (PDF tool)",

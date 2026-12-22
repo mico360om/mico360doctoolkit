@@ -12,6 +12,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
 
+from mico360.core import isolate
 from mico360.core.tools import AGGREGATE, Tool
 from mico360.core.util import (
     OutputGuard,
@@ -151,8 +152,9 @@ class _Worker(QRunnable):
             # A runner checks for cancel between its work steps, so one that
             # returns normally has finished its work: that is a success even if
             # Cancel was pressed meanwhile.
-            outputs = list(self.tool.runner(self.item, self.out_dir, self.options,
-                                            report) or [])
+            # (A big file is worked on in a helper process: core/isolate.py.)
+            outputs = list(isolate.run_unit(self.tool, self.item, self.out_dir,
+                                            self.options, report) or [])
             # A binary output that is still 0 bytes means an engine failed
             # silently (the placeholder was never filled) — that's a failure,
             # not a success, even when the unit's other outputs are fine.

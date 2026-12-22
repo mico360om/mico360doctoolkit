@@ -47,7 +47,8 @@ def main() -> int:
     check("self-test covers the tools, OCR and the UI",
           data.get("passed", 0) >= 50
           and any(r["check"] == "Searchable PDF (OCR)" for r in data.get("results", []))
-          and any(r["check"].startswith("User interface") for r in data.get("results", [])))
+          and any(r["check"].startswith("User interface") for r in data.get("results", []))
+          and any(r["check"].startswith("Large files") for r in data.get("results", [])))
     check("a readable .txt summary is written next to the JSON",
           report.with_suffix(".txt").exists())
     print()

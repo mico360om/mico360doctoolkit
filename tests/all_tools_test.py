@@ -136,21 +136,8 @@ def samples_for(tool, tmp, png):
     return [s for s in (make_one(i) for i in range(n)) if s]
 
 
-def _kill_office():
-    """Start from a clean slate — stray Office/LibreOffice instances from earlier
-    runs can deadlock COM. Best-effort; ignore errors."""
-    import subprocess
-    for name in ("soffice.exe", "soffice.bin", "WINWORD.EXE", "EXCEL.EXE", "POWERPNT.EXE"):
-        try:
-            subprocess.run(["taskkill", "/F", "/IM", name, "/T"],
-                           capture_output=True, timeout=15)
-        except Exception:
-            pass
-
-
 def main() -> int:
     setup_logging()
-    _kill_office()
     app = QApplication.instance() or QApplication([])
     app.setStyleSheet(stylesheet(settings.theme))
     saved_out = settings.output_dir

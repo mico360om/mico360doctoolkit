@@ -35,9 +35,11 @@ from PySide6.QtWidgets import (
 )
 
 from mico360.config import settings
+from mico360.core import isolate
 from mico360.core.engine import BatchController, UnitResult
+from mico360.core.preview import render as render_preview
 from mico360.core.tools import AGGREGATE, Tool
-from mico360.core.util import human_size
+from mico360.core.util import human_size, terminate_child_processes
 from mico360.logging_setup import get_logger
 from mico360.theme import palette
 from mico360.ui.file_collector import MAX_FILES, collect_entries
@@ -145,6 +147,8 @@ class ToolPage(QWidget):
         self.controller: BatchController | None = None
         self._last_outputs: list[Path] = []
         self._thumb_cache: dict = {}            # (path, mtime) -> QPixmap | None
+        self._preview_loading = None            # key of a big file's preview on its way
+        self._preview_stop = None               # …and the Event that gives it up
         self._build_ui()
 
     # -----------------------------------------------------------------
@@ -570,15 +574,28 @@ class ToolPage(QWidget):
     # -----------------------------------------------------------------
     # Thumbnail preview
     # -----------------------------------------------------------------
+    _THUMB_BOX = (720, 480)                    # enough for high-DPI screens
+
     def _update_preview(self) -> None:
         from PySide6.QtGui import QPixmap
         sel = self._selected_items()
+        key = self._thumb_key(sel[0].path) if sel else None
+        if key != self._preview_loading:
+            self._stop_big_preview()           # another file is selected now
         if not sel:
             self.preview.setPixmap(QPixmap())
             self.preview.setText("Select a file to preview")
             self.preview.setToolTip("")
             return
         it = sel[0]
+        if key is not None and key not in self._thumb_cache and isolate.is_heavy([it.path]):
+            # Reading a very big file here would freeze the window: a helper
+            # process does it, and this runs again once the picture is there.
+            self.preview.setPixmap(QPixmap())
+            self.preview.setText("Loading preview…")
+            self.preview.setToolTip(it.path.name)
+            self._load_big_preview(it.path, key)
+            return
         pix = self._thumbnail(it.path)
         if pix is not None and not pix.isNull():
             tgt = self.preview.size()
@@ -592,58 +609,69 @@ class ToolPage(QWidget):
             self.preview.setToolTip(it.path.name + more)
         else:
             self.preview.setPixmap(QPixmap())
-            self.preview.setText("No preview for this file type")
+            self.preview.setText("No preview for this file type"
+                                 if key is None or not isolate.is_heavy([it.path])
+                                 else "No preview — this file is too large")
             self.preview.setToolTip(it.path.name)
+
+    def _load_big_preview(self, path: Path, key) -> None:
+        import threading
+
+        from mico360.ui.bg import run_in_background
+        if self._preview_loading == key:
+            return                             # already on its way
+        stop = threading.Event()
+        self._preview_loading, self._preview_stop = key, stop
+
+        def show(data) -> None:
+            if stop.is_set():
+                return
+            self._preview_loading = self._preview_stop = None
+            self._remember_thumb(key, data)
+            self._update_preview()
+
+        run_in_background(self, lambda: isolate.preview(path, self._THUMB_BOX, stop),
+                          show, lambda _message: show(None))
+
+    def _stop_big_preview(self) -> None:
+        if self._preview_stop is not None:
+            self._preview_stop.set()
+            terminate_child_processes(self._preview_stop)
+        self._preview_loading = self._preview_stop = None
+
+    @staticmethod
+    def _thumb_key(path: Path):
+        try:
+            return (str(path), path.stat().st_mtime_ns)
+        except OSError:
+            return None
+
+    def _remember_thumb(self, key, data):
+        """Cache a preview — (width, height, RGBA pixels) or None — as a QPixmap."""
+        from PySide6.QtGui import QImage, QPixmap
+        pix = None
+        if data is not None:
+            w, h, pixels = data
+            pix = QPixmap.fromImage(
+                QImage(pixels, w, h, w * 4, QImage.Format_RGBA8888).copy())
+        if len(self._thumb_cache) > 64:
+            self._thumb_cache.clear()
+        self._thumb_cache[key] = pix
+        return pix
 
     def _thumbnail(self, path: Path):
         """Render a small preview of a file (cached). PDF/SVG via PyMuPDF, raster
         images (incl. HEIC) via Pillow. Returns a QPixmap or None."""
-        from PySide6.QtGui import QImage, QPixmap
-        try:
-            key = (str(path), path.stat().st_mtime_ns)
-        except OSError:
+        key = self._thumb_key(path)
+        if key is None:
             return None
         if key in self._thumb_cache:
             return self._thumb_cache[key]
-        if len(self._thumb_cache) > 64:
-            self._thumb_cache.clear()
-        box = (720, 480)                       # enough for high-DPI screens
-        pix = None
-        ext = path.suffix.lower()
         try:
-            if ext in (".pdf", ".svg"):
-                import fitz
-
-                from mico360.core.pdf_open import open_pdf
-                doc = open_pdf(path)        # repairs what MuPDF would refuse
-                try:
-                    if doc.page_count:
-                        page = doc[0]
-                        r = page.rect
-                        scale = min(box[0] / max(1.0, r.width),
-                                    box[1] / max(1.0, r.height))
-                        scale = max(0.05, min(scale, 4.0))
-                        pm = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
-                        img = QImage(bytes(pm.samples), pm.width, pm.height,
-                                     pm.stride, QImage.Format_RGB888)
-                        pix = QPixmap.fromImage(img.copy())
-                finally:
-                    doc.close()
-            else:
-                from PIL import Image
-                from PIL import ImageOps
-                with Image.open(str(path)) as im:
-                    # Honour the photo's rotation tag, as the tools do — a
-                    # phone photo previewed sideways looked wrong.
-                    im = ImageOps.exif_transpose(im).convert("RGBA")
-                    im.thumbnail(box)
-                    data = im.tobytes("raw", "RGBA")
-                    img = QImage(data, im.width, im.height, QImage.Format_RGBA8888)
-                    pix = QPixmap.fromImage(img.copy())
+            data = render_preview(path, self._THUMB_BOX)
         except Exception:
-            pix = None
-        self._thumb_cache[key] = pix
-        return pix
+            data = None
+        return self._remember_thumb(key, data)
 
     # --- backward-compatible, path-keyed accessors over the item model -------
     @property
