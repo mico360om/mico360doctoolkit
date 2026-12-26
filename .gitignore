@@ -46,3 +46,6 @@ build/_ocr_ar/
 
 # Screenshot previews (regenerate with build/_screens.py)
 screenshots/
+
+# Notes handed over between PCs: kept on disk, not in the repository.
+handover/

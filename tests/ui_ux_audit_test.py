@@ -101,11 +101,15 @@ def pdf_fixes(td: Path) -> None:
         except Exception as exc:
             check(f"metadata scrub '{privacy}' works without an Info dictionary", False,
                   f"{type(exc).__name__}: {exc}")
-    outs = P.pdf_page_numbers(src, td / "pn", {"format": "n_of_total", "start": 5}, _Report())
+    r = _Report()
+    outs = P.pdf_page_numbers(src, td / "pn", {"format": "n_of_total", "start": 5}, r)
     with fitz.open(outs[0]) as d:
         first, last = d[0].get_text(), d[-1].get_text()
+        numbered = d.page_count
     check("'n / N' counts to the last number printed", "5 / 10" in first and "10 / 10" in last,
           f"{first.split()[-3:]} … {last.split()[-3:]}")
+    check("…and the log gives the number of pages, not the last number",
+          any(f"Numbered {numbered} page(s)" in ln for ln in r.lines), r.lines)
 
     enc = td / "locked.pdf"
     with fitz.open(src) as d:

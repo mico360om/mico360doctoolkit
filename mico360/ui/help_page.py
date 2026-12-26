@@ -61,6 +61,10 @@ tool automatically.</p>
       window does the same — nothing keeps running in the background. A file that fails or is
       cancelled leaves nothing half-written behind, and a file you chose to overwrite is only
       replaced once its new version has been saved.</li>
+  <li>If the app is closed by force, or the computer loses power, while it is replacing a
+      file, the <b>earlier version is put back the next time the app starts</b>. An
+      unfinished result found under that name is not deleted: it is kept next to it as
+      <i>“name (interrupted run)”</i>, and you can delete it.</li>
   <li><b>Merge</b> and <b>Images → PDF</b> always combine <i>every</i> file in the queue,
       including ones finished in an earlier run.</li>
   <li>If a run finishes with failures, a <b>Retry <i>N</i> failed</b> button appears — one
@@ -166,7 +170,10 @@ tool automatically.</p>
       already have text</b> to replace an earlier or poor OCR layer on scanned pages (only the
       hidden OCR text is removed — visible text, stamps, comments and pending redactions stay
       exactly as they were). Large text is read
-      correctly at every <b>Quality</b> setting. Hover over any option to see a fuller
+      correctly at every <b>Quality</b> setting. Scanned pages larger than about A3
+      (drawings, posters) are read at a lower resolution so they fit in memory, and a
+      page that still doesn't fit is read again smaller instead of failing the file; the
+      page itself is never changed. Hover over any option to see a fuller
       explanation.</li>
   <li><b>PDF → …</b> — one tool to convert a PDF to <b>Word</b> (editable .docx; turn on
       <b>OCR</b> for scanned pages — scanned pages inside an otherwise normal PDF are recognised
@@ -352,6 +359,13 @@ and recovers the text.</p>
   <li>Everything runs <b>locally</b> — your files are never uploaded anywhere.</li>
   <li>Processing runs in <b>parallel across CPU cores</b> — tune it in
       <b>Settings → Performance</b>.</li>
+  <li><b>Very large files</b> (from about 48 MB, or images from 80 megapixels) are worked on
+      by a separate helper copy of the app, so the window stays responsive and
+      <b>Cancel</b> stops them at once. You may see a second <i>MICO360 Doc Toolkit</i>
+      entry in Task Manager while one runs; it closes by itself. Several large files wait
+      for each other when memory is short, and the pages of a long PDF are shared between
+      helpers for Word, Excel and Markdown. If one file is too large for the computer's
+      free memory, only that file fails, with a message — close other apps or split it.</li>
   <li>If a file fails, hover it for the reason, or open <b>Activity</b> /
       <b>Settings → Open logs folder</b> for details.</li>
   <li>Office → PDF downloads its engine (LibreOffice) once on first use — no Microsoft Office

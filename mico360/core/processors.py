@@ -2271,12 +2271,33 @@ def _normalize_tounicode(doc, pages) -> None:
                 log.debug("couldn't normalise a ToUnicode map", exc_info=True)
 
 
+# Reading a page takes far more memory than its picture: the recogniser keeps
+# several float copies of it, and its own working memory grows with the page.
+# Measured with RapidOCR 1.2 (the Windows build), which reads the page at full
+# size: about 150 MB per megapixel on the CPU and 380 MB on the GPU, so an A0
+# scan at 300 dpi (139 megapixels) needed over 20 GB and was refused. A page
+# over this size is read at fewer dpi instead; an A3 page at 300 dpi and an A4
+# page at 400 dpi are under it. Only the reading is affected: the page in the
+# result is the original.
+_OCR_MAX_PIXELS = 20_000_000
+_OCR_MIN_DPI = 100            # a page that still doesn't fit in memory at this fails
+
+
+def _ocr_render_dpi(page, dpi: int) -> int:
+    """*dpi*, lowered for a page that would be over ``_OCR_MAX_PIXELS``."""
+    r = page.rect
+    px = max(1.0, abs(r.width) * dpi / 72.0) * max(1.0, abs(r.height) * dpi / 72.0)
+    if px > _OCR_MAX_PIXELS:
+        dpi = max(1, int(dpi * (_OCR_MAX_PIXELS / px) ** 0.5))
+    return _fit_render_dpi(page, dpi)
+
+
 def _render_page_image(page, dpi: int = _OCR_DPI):
     """Rasterise a page to an RGB numpy array for OCR. Returns (image, dpi)."""
     import numpy as np
 
     dpi = _clampi(dpi, 72, 600, _OCR_DPI)
-    fit = _fit_render_dpi(page, dpi)        # a huge page: fewer dpi, not GBs
+    fit = _ocr_render_dpi(page, dpi)        # a huge page: fewer dpi, not GBs
     if fit < dpi:
         log.warning("OCR: page is very large — rendering at %d dpi instead of %d", fit, dpi)
         dpi = fit
@@ -2432,9 +2453,19 @@ def _ocr_image_lines(engine, img, dpi: int,
 def _ocr_page_lines(engine, page, dpi: int = _OCR_DPI,
                     min_score: float = _OCR_MIN_SCORE) -> list[tuple[str, tuple]]:
     """OCR one page; return [(text, (x0, y0, x1, y1))] with coords in PDF points.
-    Renders at ``dpi`` (clamped) for accuracy and filters low-confidence noise."""
-    img, used_dpi = _render_page_image(page, dpi)
-    return _ocr_image_lines(engine, img, used_dpi, min_score)
+    Renders at ``dpi`` (clamped) for accuracy and filters low-confidence noise.
+    A page that doesn't fit in the free memory is read again at fewer dpi,
+    down to ``_OCR_MIN_DPI``, instead of failing the file."""
+    while True:
+        img, used_dpi = _render_page_image(page, dpi)
+        try:
+            return _ocr_image_lines(engine, img, used_dpi, min_score)
+        except Exception as exc:
+            if used_dpi <= _OCR_MIN_DPI or not _is_out_of_memory(exc):
+                raise
+        del img                              # free it before the smaller one
+        dpi = max(_OCR_MIN_DPI, int(used_dpi * 0.7))       # half the pixels
+        log.warning("OCR ran out of memory on a page; reading it again at %d dpi", dpi)
 
 
 # Rough peak working memory of one concurrent CPU OCR inference on a large page.
@@ -2448,7 +2479,7 @@ def _ocr_page_bytes(src: Path, indices: list[int], dpi: int) -> int:
         largest = 0
         for i in indices:
             r = doc[i].rect
-            use = _fit_render_dpi(doc[i], dpi) / 72.0
+            use = _ocr_render_dpi(doc[i], dpi) / 72.0
             largest = max(largest, int(abs(r.width) * use * abs(r.height) * use * 3))
         return largest
     finally:
@@ -2485,8 +2516,8 @@ def _ocr_pages_concurrent(src: Path, indices: list[int],
         workers = 1
     # Each concurrent CPU inference needs its own working memory (large pages at
     # 300-400 dpi): don't start more than the free RAM comfortably allows.
-    # An A0 page at 300 dpi is 418 MB of pixels by itself, and is copied a few
-    # times on the way to the recogniser.
+    # The largest page that is read (_OCR_MAX_PIXELS) is 60 MB of pixels by
+    # itself, and is copied a few times on the way to the recogniser.
     page_bytes = _ocr_page_bytes(src, indices, dpi)
     avail = available_memory_bytes()
     if avail:
@@ -4438,7 +4469,8 @@ def pdf_page_numbers(src: Path, out_dir: Path, opt: dict, report: Report) -> lis
     try:
         # "n / N": N is the last number printed, so numbering that starts at
         # 5 on a 6-page PDF reads 5 / 10 … 10 / 10, not 5 / 6 … 10 / 6.
-        total = start + doc.page_count - 1
+        pages = doc.page_count
+        total = start + pages - 1
         for i, page in enumerate(doc):
             _check_cancel(report)
             num = start + i
@@ -4459,14 +4491,14 @@ def pdf_page_numbers(src: Path, out_dir: Path, opt: dict, report: Report) -> lis
             page.insert_text(fitz.Point(x, y) * page.derotation_matrix, label,
                              fontsize=size, fontname="helv", color=(0, 0, 0),
                              rotate=page.rotation)
-            _progress(report, i + 1, total)
+            _progress(report, i + 1, pages)
         out = build_output_path(src, out_dir, ".pdf", name_suffix="_numbered",
                                 overwrite=opt.get("overwrite", False),
                                 numbered=opt.get("same_as_source", False))
         _save_pdf(doc, out, garbage=3, deflate=True)
     finally:
         doc.close()
-    report(f"Numbered {total} page(s) → {out.name}")
+    report(f"Numbered {pages} page(s) → {out.name}")
     return [out]
 
 

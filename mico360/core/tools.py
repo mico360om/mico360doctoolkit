@@ -309,7 +309,9 @@ TOOLS: list[Tool] = [
             ], hint="Higher: better on small print, but slower.",
                    details="Fast renders pages at 200 dpi, Balanced at 300 dpi and High at "
                            "400 dpi. Large text (headings, phone photos) is handled "
-                           "automatically at every setting."),
+                           "automatically at every setting. Pages larger than about A3 "
+                           "(drawings, posters) are read at fewer dpi so they fit in "
+                           "memory; the page in the result is unchanged."),
             Option("ocr_redo", "Redo OCR on pages that already have text", "bool", False,
                    hint="Replaces an earlier OCR layer; real text stays.",
                    details="Pages that already contain text are normally skipped. Tick "

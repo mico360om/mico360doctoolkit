@@ -393,9 +393,18 @@ def test_pdf_date_dst():
         return LocalDT
 
     summer, winter = (2026, 7, 1, 12, 0, 0), (2026, 1, 15, 12, 0, 0)
-    for zone, s_off, w_off in (("Europe/London", "+01'00'", "+00'00'"),
-                               ("America/New_York", "-04'00'", "-05'00'"),
-                               ("Asia/Karachi", "+05'00'", "+05'00'")):
+    zones = (("Europe/London", "+01'00'", "+00'00'"),
+             ("America/New_York", "-04'00'", "-05'00'"),
+             ("Asia/Karachi", "+05'00'", "+05'00'"))
+    try:
+        ZoneInfo(zones[0][0])
+    except Exception:
+        # Windows has no time-zone database of its own: Python needs the tzdata
+        # package for these (the app itself only asks Windows for its own zone).
+        print("[SKIP] PDF date offsets in other zones: no time-zone data "
+              "(pip install tzdata)")
+        zones = ()
+    for zone, s_off, w_off in zones:
         L = local_in(zone)
         got_s, got_w = P._pdf_date(L(*summer)), P._pdf_date(L(*winter))
         check(f"PDF date offset in {zone} follows summer time",

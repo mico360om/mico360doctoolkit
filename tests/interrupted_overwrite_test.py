@@ -108,10 +108,75 @@ def main() -> int:
     n = util.recover_interrupted_backups()
     check("the next start puts the file back", n == 1 and target.read_bytes() == OLD,
           f"restored={n} now={listing(out)}")
+    # The half-written file can't be told from one the user saved under that
+    # name after the crash, so it is kept beside the restored file, not deleted.
+    aside = out / "plot_compressed (interrupted run).pdf"
+    check("…keeping what was under its name as '… (interrupted run)'",
+          listing(out) == {"plot_compressed (interrupted run).pdf": 18,
+                           "plot_compressed.pdf": len(OLD)},
+          str(listing(out)))
     check("…leaving no backup and no journal",
-          listing(out) == {"plot_compressed.pdf": len(OLD)} and not journal.exists(),
+          ".plot_compressed.pdf.mico-bak" not in listing(out) and not journal.exists(),
           f"{listing(out)} journal={journal.exists()}")
     check("a second start finds nothing to do", util.recover_interrupted_backups() == 0)
+    aside.unlink()
+
+    # ---- what the next start finds under the name ------------------------------
+    def interrupted(now: bytes | None) -> Path:
+        """The state a killed run leaves: the old file in its backup, listed in
+        the journal, and *now* (None: nothing) under the name."""
+        bak = out / ".plot_compressed.pdf.mico-bak"
+        os.replace(target, bak)
+        if now is not None:
+            target.write_bytes(now)
+        journal.write_text(json.dumps([{"path": str(target), "bak": str(bak)}]),
+                           encoding="utf-8")
+        return bak
+
+    interrupted(b"")
+    n = util.recover_interrupted_backups()
+    check("an empty placeholder under the name is simply replaced",
+          n == 1 and listing(out) == {"plot_compressed.pdf": len(OLD)}, str(listing(out)))
+
+    interrupted(None)
+    n = util.recover_interrupted_backups()
+    check("nothing under the name: the file is put back",
+          n == 1 and listing(out) == {"plot_compressed.pdf": len(OLD)}, str(listing(out)))
+
+    mine = b"%PDF-1.7 a file the user saved here after the crash\n"
+    (out / "plot_compressed (interrupted run).pdf").write_bytes(b"an earlier one")
+    interrupted(mine)
+    n = util.recover_interrupted_backups()
+    kept = out / "plot_compressed (interrupted run) (2).pdf"
+    check("a file saved under the name since is never deleted or overwritten",
+          n == 1 and target.read_bytes() == OLD and kept.exists()
+          and kept.read_bytes() == mine
+          and (out / "plot_compressed (interrupted run).pdf").read_bytes() == b"an earlier one",
+          str(listing(out)))
+    kept.unlink()
+    (out / "plot_compressed (interrupted run).pdf").unlink()
+
+    bak = interrupted(mine)
+    real = os.replace
+
+    def locked(a, b):
+        if str(a) == str(target):            # the file under the name can't be moved
+            raise PermissionError(13, "in use")
+        return real(a, b)
+    os.replace = locked
+    try:
+        n = util.recover_interrupted_backups()
+    finally:
+        os.replace = real
+    check("a name that can't be cleared keeps both files, and its journal entry",
+          n == 0 and target.read_bytes() == mine and bak.read_bytes() == OLD
+          and journal.exists(), f"restored={n} {listing(out)}")
+    n = util.recover_interrupted_backups()
+    kept = out / "plot_compressed (interrupted run).pdf"
+    check("…and the start after that puts it back",
+          n == 1 and target.read_bytes() == OLD and kept.read_bytes() == mine
+          and not journal.exists(), f"restored={n} {listing(out)}")
+    kept.unlink()
 
     # ---- normal runs leave the journal empty -------------------------------------
     from PySide6.QtCore import QEventLoop, QTimer

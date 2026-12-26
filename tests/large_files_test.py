@@ -477,7 +477,13 @@ def incompressible_image() -> None:
     real = pdf_open.repair_overlong_images
     pdf_open.repair_overlong_images = lambda _doc: 0
     try:
-        ok, why = P.verify_pdf_integrity(pdf, small_pdf(WORK / "blank.pdf", 1, ""), "structural")
+        try:
+            ok, why = P.verify_pdf_integrity(pdf, small_pdf(WORK / "blank.pdf", 1, ""),
+                                             "structural")
+        except RuntimeError as exc:
+            # MuPDF up to 1.27 refuses the whole page instead of leaving the
+            # image out: the file then fails, which keeps the original as well.
+            ok, why = "compression bomb" not in str(exc), [f"image: {exc}"]
         check("a vanished image fails the check after compressing",
               not ok and any("image" in w for w in why), why)
     finally:
@@ -553,6 +559,11 @@ def image_comparison() -> None:
 
 
 def picture_too_big_to_trace() -> None:
+    import vtracer
+    if not hasattr(vtracer, "convert_file"):
+        # Before 1.0 the tracer has no limit on pixels, so nothing is embedded.
+        print("[SKIP] a picture too big to trace: this vtracer has no pixel limit")
+        return
     src, r = WORK / "wide.png", _Report()     # 135 megapixels, one colour
     Image.new("L", (13_500, 10_000), 200).save(src, compress_level=1)
     out = P.image_to_svg(src, WORK / "traced", {"mode": "trace"}, r)[0]
@@ -594,8 +605,68 @@ def very_large_pages_in_ocr() -> None:
     d.close()
     size = P._ocr_page_bytes(a0, [0], 300)
     small = P._ocr_page_bytes(small_pdf(WORK / "a4.pdf"), [0], 300)
-    check("OCR knows how big a page will be", size > 100 << 20 > small,
+    check("OCR knows how big a page will be", P._OCR_MAX_PIXELS * 3 >= size > small,
           f"A0 {size >> 20} MB, A4 {small >> 20} MB")
+
+    # Reading a page takes about 150 MB a megapixel (380 on the GPU): an A0 scan
+    # at 300 dpi would take over 20 GB. It is read at fewer dpi; A3 and A4 aren't.
+    d = fitz.open()
+    for w, h in ((2384, 3370), (1191, 1684), (842, 1191), (595, 842)):    # A0 A2 A3 A4
+        d.new_page(width=w, height=h)
+    got = [P._ocr_render_dpi(d[0], 300), P._ocr_render_dpi(d[1], 300),
+           P._ocr_render_dpi(d[2], 300), P._ocr_render_dpi(d[3], 400)]
+    pixels = [d[i].rect.width * d[i].rect.height * (got[i] / 72) ** 2 for i in range(4)]
+    check("OCR reads an A0 or A2 scan at fewer dpi, an A3 at 300 and an A4 at 400 as asked",
+          got[0] < got[1] < 300 and got[2:] == [300, 400]
+          and all(p <= P._OCR_MAX_PIXELS for p in pixels) and pixels[0] > 18e6,
+          f"{got}, {[round(p / 1e6, 1) for p in pixels]} MP")
+
+    # A page that doesn't fit in the free memory is read again, smaller.
+    seen: list = []
+
+    def reads(limit, error=MemoryError("Unable to allocate 1.56 GiB")):
+        def lines(engine, img, dpi, min_score=0.5, report=None):
+            seen.append((dpi, img.shape[0] * img.shape[1]))
+            if img.shape[0] * img.shape[1] > limit:
+                raise error
+            return [("TEXT", (dpi, 0.0, 1.0, 1.0))]
+        return lines
+    real = P._ocr_image_lines
+    try:
+        P._ocr_image_lines = reads(2_000_000)
+        out = P._ocr_page_lines(None, d[3], 300)             # A4: 8.7 megapixels at 300 dpi
+        check("a page that runs out of memory is read again at fewer dpi, not refused",
+              out and out[0][0] == "TEXT" and [s[0] for s in seen] == [300, 210, 147, 102]
+              and seen[-1][1] <= 2_000_000 and out[0][1][0] == 102, str(seen))
+        seen.clear()
+        P._ocr_image_lines = reads(0)
+        try:
+            P._ocr_page_lines(None, d[3], 300)
+            stopped = "no error"
+        except MemoryError:
+            stopped = "MemoryError"
+        check("…and gives up below 100 dpi, with the memory error",
+              stopped == "MemoryError" and seen[-1][0] == P._OCR_MIN_DPI and len(seen) == 5,
+              f"{stopped} {seen}")
+        seen.clear()
+        wrapped = ValueError("ONNXRuntime inferece failed.")
+        wrapped.__cause__ = RuntimeError("[ONNXRuntimeError] : 1 : FAIL : bad allocation")
+        P._ocr_image_lines = reads(2_000_000, wrapped)
+        out = P._ocr_page_lines(None, d[3], 300)
+        check("…the same for the recogniser's own 'bad allocation'",
+              bool(out) and len(seen) == 4, str(seen))
+        seen.clear()
+        P._ocr_image_lines = reads(0, ValueError("not about memory"))
+        try:
+            P._ocr_page_lines(None, d[3], 300)
+            stopped = "no error"
+        except ValueError:
+            stopped = "ValueError"
+        check("…while any other error is not tried again", stopped == "ValueError"
+              and len(seen) == 1, f"{stopped} {seen}")
+    finally:
+        P._ocr_image_lines = real
+        d.close()
 
 
 def long_office_conversions() -> None:
@@ -663,12 +734,19 @@ def cancelled_libreoffice_leaves_nothing() -> None:
         places.append(how["temp"])
         return real[0]([sys.executable, "-c", code], **how)
     seen = []
+
+    def no_office(*_a, **_k):
+        # If the stand-in stops early (a PC under load), the app would go on to
+        # Microsoft Office: a test must never open the user's real Excel.
+        raise RuntimeError("Microsoft Office is not used in this test")
+    office, P._office_com_to_pdf = P._office_com_to_pdf, no_office
     P.run_subprocess, P.ensure_libreoffice = stand_in, lambda report: "soffice"
     try:
         s, _o, _g, took = run("office_to_pdf", [src], WORK / "lo", at=[
             (3.0, lambda c: (seen.extend(places[0].iterdir()), c.cancel()))])
     finally:
         P.run_subprocess, P.ensure_libreoffice = real
+        P._office_com_to_pdf = office
     check("Cancel ends LibreOffice", s.get("cancelled") and took < 6, f"{took:.1f} s")
     check("...and removes the temporary files it left",
           [p.name for p in seen] == ["lu123.tmp"] and not seen[0].exists()

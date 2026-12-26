@@ -462,10 +462,39 @@ def _journal_update(add=None, remove=None) -> None:
         _journal_write(jf, entries)
 
 
+INTERRUPTED_MARK = " (interrupted run)"
+
+
+def _make_way(path: Path) -> bool:
+    """Clear *path* for the file that is being put back, without destroying
+    what is there now. An empty file is the interrupted run's placeholder and is
+    deleted. Anything else is usually that run's half-written output, but it
+    could just as well be a file the user saved under that name since, and the
+    two can't be told apart: it is kept beside it as 'name (interrupted
+    run).ext'. False when the name couldn't be cleared."""
+    if not os.path.lexists(path):
+        return True
+    try:
+        if os.path.isfile(path) and os.path.getsize(path) == 0:
+            return _force_unlink(path)
+        keep = path.with_name(f"{path.stem}{INTERRUPTED_MARK}{path.suffix}")
+        i = 2
+        while os.path.lexists(keep):
+            keep = path.with_name(f"{path.stem}{INTERRUPTED_MARK} ({i}){path.suffix}")
+            i += 1
+        os.replace(str(path), str(keep))
+        _warn("kept what was under %s as %s", path, keep.name)
+        return True
+    except OSError as exc:
+        _warn("couldn't clear %s to put its earlier version back: %s", path, exc)
+        return False
+
+
 def recover_interrupted_backups() -> int:
     """Put back the files an interrupted run (the app killed, or crashed, while
     a unit was replacing them) left only in their hidden backup. Call once at
-    start-up, before any batch runs. Returns how many were put back."""
+    start-up, before any batch runs. Returns how many were put back. Nothing
+    that is found under a file's name is deleted, see :func:`_make_way`."""
     jf = _journal_file()
     if jf is None or not os.path.lexists(jf):
         return 0
@@ -475,6 +504,8 @@ def recover_interrupted_backups() -> int:
             path, bak = Path(str(e.get("path", ""))), Path(str(e.get("bak", "")))
             if not e.get("bak") or not os.path.lexists(bak):
                 continue
+            if not _make_way(path):
+                continue                     # stays in the journal for the next start
             _restore_backup(path, bak)
             if not os.path.lexists(bak):
                 restored += 1

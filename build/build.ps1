@@ -40,6 +40,17 @@ if ($LASTEXITCODE -ne 0) { throw "pip self-upgrade failed (exit $LASTEXITCODE)" 
 if ($LASTEXITCODE -ne 0) { throw "pip install -r requirements.txt failed (exit $LASTEXITCODE)" }
 & $Py -m pip install pyinstaller -c constraints.txt
 if ($LASTEXITCODE -ne 0) { throw "pip install pyinstaller failed (exit $LASTEXITCODE)" }
+# Upgrading PySide6 in an existing venv can leave it unusable: pip removes the
+# old version's files after it has written the new ones, and PySide6\__init__.py
+# goes with them ("DLL load failed while importing QtCore"). Put it back.
+& $Py -c "exec('try:\n from PySide6 import QtCore, QtWidgets\nexcept Exception:\n raise SystemExit(1)')"
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "PySide6 doesn't load after the update - reinstalling it..." -ForegroundColor Yellow
+    & $Py -m pip install --force-reinstall --no-deps PySide6 PySide6_Essentials PySide6_Addons shiboken6 -c constraints.txt
+    if ($LASTEXITCODE -ne 0) { throw "Reinstalling PySide6 failed (exit $LASTEXITCODE)" }
+    & $Py -c "from PySide6 import QtCore, QtWidgets"
+    if ($LASTEXITCODE -ne 0) { throw "PySide6 still doesn't load after reinstalling it" }
+}
 
 # GPU OCR: swap the CPU onnxruntime that rapidocr pulled for the DirectML build,
 # so OCR can run on ANY Direct3D-12 GPU (NVIDIA/AMD/Intel) with CPU fallback.

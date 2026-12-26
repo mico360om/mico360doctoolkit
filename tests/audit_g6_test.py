@@ -425,9 +425,10 @@ def test_output_ceiling(work: Path):
         asked.clear()
         with fitz.open(str(pdf)) as doc:
             _, dpi_big = P._render_page_image(doc[0], 600)
-            _, dpi_a4 = P._render_page_image(doc[1], 600)
-        check("OCR render: a 200-inch page at 600 dpi is lowered, A4 is not",
-              dpi_big < 600 and asked[0] == dpi_big and dpi_a4 == 600 and asked[1] == 600,
+            _, dpi_a4 = P._render_page_image(doc[1], 400)
+        check("OCR render: a 200-inch page at 600 dpi is lowered, A4 at 400 dpi is not",
+              dpi_big < 600 and asked[0] == dpi_big and dpi_a4 == 400 and asked[1] == 400
+              and (200 * dpi_big) ** 2 <= P._OCR_MAX_PIXELS,
               f"{dpi_big} / {dpi_a4}")
 
         # SVG: width 20000 on a 1:100 SVG would be 20000 × 2,000,000.

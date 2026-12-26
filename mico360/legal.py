@@ -5,7 +5,7 @@ from mico360 import __app_name__, __publisher__, __version__
 
 # Bump whenever the Terms or Privacy Policy text changes (shown on both pages;
 # tests/docs_sync_test.py checks it is a real, current date).
-LEGAL_UPDATED = "4 December 2026"
+LEGAL_UPDATED = "23 December 2026"
 
 EMAIL = "info@mico360.com"
 WEBSITE = "www.mico360.com"
@@ -207,7 +207,10 @@ sent anywhere.</p>
 you configure AI — your encrypted API key and remembered model list) are saved on
 your own computer so the app remembers your settings. A local activity log is kept
 on your device to help with troubleshooting and never leaves your machine unless
-you choose to attach it to an error report. <b>Clear</b> on the Activity page empties
+you choose to attach it to an error report. While the app is replacing a file you
+chose to overwrite, the <b>location of that file</b> is noted in a small recovery
+list next to your preferences, so the earlier version can be put back if the app is
+interrupted; the entry is removed as soon as the file is finished. <b>Clear</b> on the Activity page empties
 the on-screen list; the log files themselves are in the app's logs folder, where
 you can delete them.</p>
 

@@ -449,7 +449,16 @@ def main() -> int:
                 continue
             print(f"--- {fn.__name__}")
             t0 = time.perf_counter()
-            fn()
+            # Sharing pages out depends on the free memory. These two are about
+            # the sharing itself, so they mustn't fail on a PC that is busy with
+            # other things at the moment (when_to_share covers a PC that is short).
+            real_free = util.available_memory_bytes
+            if fn in (pages_dealt_out, helpers_that_fail):
+                util.available_memory_bytes = lambda: 16 << 30
+            try:
+                fn()
+            finally:
+                util.available_memory_bytes = real_free
             print(f"    ({time.perf_counter() - t0:.1f}s)")
     finally:
         os.environ.pop("MICO360_ISOLATE", None)
