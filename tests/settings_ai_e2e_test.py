@@ -443,8 +443,18 @@ res = []
 for (w, h) in SIZES:
     win = MainWindow()
     win.setAttribute(Qt.WA_DontShowOnScreen, True)
-    win.resize(w, h)
     win.show()
+    app.processEvents()
+    # After show(), not before: when it opens, the window fits itself to the
+    # screen, which undid a size set earlier (on a 1024 x 768 screen at 200 %
+    # every "size" was really 512 px wide, and on a large one about 1180).
+    win.resize(w, h)
+    app.processEvents()
+    if abs(win.width() - w) > 2 or abs(win.height() - h) > 2:
+        res.append({"size": [w, h], "problems": [],
+                    "skipped": f"the screen only gives {win.width()} x {win.height()}"})
+        win.close()
+        continue
     labels = {it._label: it for it in win.sidebar._items}
     labels["Settings"].click()
     app.processEvents()
@@ -519,6 +529,9 @@ def test_layout(out_dir: Path) -> None:
         for r in json.loads(line[7:]):
             what = ("update dialog" if r["size"] == "dialog"
                     else f"Settings → AI at {r['size'][0]}x{r['size'][1]}")
+            if r.get("skipped"):
+                print(f"[SKIP] {what}, {scale}x scaling: {r['skipped']}")
+                continue
             check(f"{what}, {scale}x scaling: nothing cut off or overflowing",
                   not r["problems"], "; ".join(r["problems"]))
 

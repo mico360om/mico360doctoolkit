@@ -35,13 +35,5 @@ jobs:
       - name: Install LibreOffice
         run: choco install libreoffice-fresh -y --no-progress
 
-      # The layout checks open real windows of up to 1600 x 900 at 200 % scaling:
-      # the machine's own 1024 x 768 screen is too small for them.
-      - name: Use a larger screen
-        run: |
-          try { Set-DisplayResolution -Width 2560 -Height 1440 -Force -ErrorAction Stop }
-          catch { Set-DisplayResolution -Width 1920 -Height 1080 -Force }
-          Get-DisplayResolution
-
       - name: Run every suite
         run: python tests\run_suite.py --jobs 2
